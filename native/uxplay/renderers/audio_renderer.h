@@ -43,6 +43,10 @@ void audio_renderer_flush();
  * discontinuity (lost-packet skip / stream restart), so the recovered
  * stream resumes at ~zero latency instead of dragging a fixed lag */
 void audio_renderer_reset_output();
+/* REditor: rebind the AUHAL output to the current default output device
+ * (call between stop and start on a default-device change; no-op for
+ * osxaudiosink, where restarting the pipeline already reopens the sink) */
+void audio_renderer_rebind_output();
 void audio_renderer_destroy();
 unsigned int audio_renderer_listen(void *loop, int id);
 #ifdef __cplusplus

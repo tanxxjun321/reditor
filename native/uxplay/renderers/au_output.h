@@ -6,7 +6,10 @@
 extern "C" {
 #endif
 
-int  au_output_init(void);   /* 创建并初始化 AUHAL(幂等);0 = 成功 */
+/* 创建并初始化 AUHAL(幂等);0 = 成功。
+ * 注意:HALOutput 绑定的是创建那一刻的默认输出设备,不跟随系统默认设备
+ * 变化——默认设备变化时须 destroy 后重新 start 才能绑到新设备 */
+int  au_output_init(void);
 int  au_output_start(void);  /* 开始播放(幂等);0 = 成功 */
 void au_output_stop(void);   /* 停止并清空缓冲 */
 /* 清空环形缓冲(不停止 AU)。用于流出现断档(丢包跳洞/流重启)后丢弃陈旧

@@ -289,6 +289,17 @@ void audio_renderer_stop() {
     }
 }
 
+/* 默认输出设备变化(插拔耳机等)时,让 auhal 输出重新绑定到新设备。
+ * HALOutput 在创建时绑定当时的默认设备,不跟随系统默认设备变化;而 g_au
+ * 全局缓存,仅 stop/start 复用同一个 AU,声音仍走旧设备——这是当年
+ * "跟随默认输出"修复(osxaudiosink 时代,重启管线即重开 sink)在 auhal
+ * 模式下失效的原因。销毁后下一次 au_output_start 会重建并绑定当前默认设备。
+ * 所有 renderer_type 共享同一 sink 形态,检查 [0] 即可;osxaudiosink
+ * 模式(诊断用)无需此步。须在 stop 之后、start 之前调用(GLib 线程)。 */
+void audio_renderer_rebind_output() {
+    if (renderer_type[0] && renderer_type[0]->auhal_sink) au_output_destroy();
+}
+
 static void get_renderer_type(unsigned char *ct, int *id) {
     render_audio = FALSE;
     *id = -1;

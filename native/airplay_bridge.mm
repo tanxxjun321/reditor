@@ -211,6 +211,10 @@ static gboolean audio_restart_cb(gpointer) {
     if (g_running && g_audio_active) {
         emit(AP_EV_LOG, "default audio output changed; restarting audio renderer");
         audio_renderer_stop();
+        /* auhal 模式下 AU 固定在创建时的默认设备上(HALOutput 不跟随系统
+         * 默认设备变化),销毁后由 start 重建绑定到新设备;osxaudiosink
+         * 模式下为 no-op */
+        audio_renderer_rebind_output();
         audio_renderer_start(&g_audio_ct);
         apply_volume();
     }
