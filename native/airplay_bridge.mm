@@ -289,6 +289,19 @@ static std::atomic<bool>    g_reset_clock_on_rebuild{false};
 #define AP_DEAD_NS 15000000000LL
 static std::atomic<uint64_t> g_last_activity_ns{0};   /* any client traffic: video, audio, NTP */
 
+/* Stale-stream watchdog. After a sender-initiated pause/resume the client
+ * can resume with its video timeline anchored seconds in the past, then
+ * deliver permanently stale frames at realtime pace (observed: constant
+ * +3.0s/+4.6s arrival lateness for the rest of the session; audio runs on
+ * its own timeline and stays live, so A/V drift apart). No receiver-side
+ * adjustment fixes stale content — re-mapping the clock only masks the
+ * metric — so after AP_STALE_HOLD_NS of continuous staleness the session
+ * is dropped; the client re-dials within ~1s with a fresh timeline. */
+#define AP_STALE_FRAME_NS 1500000000LL   /* a frame this late counts stale   */
+#define AP_STALE_HOLD_NS  8000000000LL   /* tolerate staleness this long     */
+#define AP_MAX_MISMATCH_NS 2000000000LL  /* never ratchet clock offset by >2s */
+static std::atomic<int64_t> g_stale_since_ns{0};    /* realtime ns, 0 = fresh */
+
 /* Called from raop_ntp.c after every successful timing exchange — the
  * protocol-level keepalive that still runs while the screen is static. */
 extern "C" void airplay_ntp_activity(void) {
@@ -302,6 +315,13 @@ static gboolean dead_conn_watchdog_cb(void *) {
         && (int64_t) (get_local_time() - act) > AP_DEAD_NS) {
         g_last_activity_ns = 0;   /* fire once */
         emit(AP_EV_LOG, "no client traffic for 15s; dropping stalled connection");
+        raop_remove_known_connections(g_raop);
+    }
+    int64_t stale_since = g_stale_since_ns.load();
+    if (stale_since && g_open_connections > 0
+        && (int64_t) get_local_time() - stale_since > AP_STALE_HOLD_NS) {
+        g_stale_since_ns = 0;     /* fire once */
+        emit(AP_EV_LOG, "video stream stale for >8s; forcing reconnect for a fresh timeline");
         raop_remove_known_connections(g_raop);
     }
     return G_SOURCE_CONTINUE;
@@ -472,6 +492,7 @@ static void cb_conn_destroy(void *cls) {
     if (g_open_connections > 0) g_open_connections--;
     if (g_open_connections == 0) {
         g_clock_offset = 0;
+        g_stale_since_ns = 0;
         /* 同 audio_start_cb:收敛到 GLib 线程执行,见上方注释 */
         if (g_loop) g_idle_add(audio_stop_cb, nullptr);
         else { audio_renderer_stop(); g_audio_active = false; }
@@ -572,6 +593,15 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
     uint64_t local = data->ntp_time_local ? data->ntp_time_local : get_local_time();
     map_pts(&data->ntp_time_remote, local);
     g_last_activity_ns.store(get_local_time());
+    /* feed the staleness watchdog: how far the mapped PTS lags the wall
+     * clock. Fresh streams sit ~-85ms (sender paces ahead); a resumed
+     * stale timeline pins this at seconds. */
+    if ((int64_t) get_local_time() - (int64_t) data->ntp_time_remote > AP_STALE_FRAME_NS) {
+        int64_t zero = 0;
+        g_stale_since_ns.compare_exchange_strong(zero, (int64_t) get_local_time());
+    } else {
+        g_stale_since_ns.store(0);
+    }
     {
         std::lock_guard<std::mutex> lk(g_video_mtx);
         if (g_video_rebuilding.load()) {
@@ -593,6 +623,19 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
         pts_mismatch = video_renderer_render_buffer(data->data, &data->data_len,
                                                     &data->nal_count, &data->ntp_time_remote);
         if (pts_mismatch) {
+            if (pts_mismatch > AP_MAX_MISMATCH_NS) {
+                /* a frame seconds older than the pipeline base time is not a
+                 * startup edge effect — the sender resumed with a stale
+                 * timeline. Ratcheting the offset up by that amount would
+                 * shift every future frame later by the same amount and
+                 * freeze the picture. Present the stale frame untimestamped
+                 * instead (decode chain stays intact, fast-forwards through
+                 * the stale tail); the staleness watchdog reconnects if the
+                 * stream does not return to fresh timestamps. */
+                video_renderer_render_buffer_replay(data->data, &data->data_len,
+                                                    &data->nal_count, &data->ntp_time_remote);
+                return;
+            }
             g_clock_offset += pts_mismatch;
             data->ntp_time_remote += pts_mismatch;
         }
