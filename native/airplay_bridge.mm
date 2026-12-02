@@ -1,16 +1,14 @@
 /*
  * airplay_bridge.mm — AirPlay receiver bridge for AirMirror.
  *
- * Wraps the UxPlay core (native/uxplay/lib, GPLv3/LGPL-2.1+) and its
- * GStreamer renderers (native/uxplay/renderers, GPLv3) behind a small C API.
- * Wiring below is a reduced version of uxplay.cpp: mirroring (H.264) +
- * AAC/ALAC audio only, no HLS, no cover-art rendering.
+ * Wraps the UxPlay core (native/uxplay/lib, LGPL-2.1+) and the app's own
+ * GStreamer renderers (native/gplfree/, written for this project) behind
+ * a small C API. Wiring below is a reduced version of uxplay.cpp:
+ * mirroring (H.264/H.265) + AAC/ALAC audio only, no HLS, no cover-art.
  *
- * Rendering: the video pipeline is fully GPU zero-copy (h264parse ! vtdec !
- * glcolorconvert ! glimagesink) — VideoToolbox decodes into GL textures and
- * glimagesink renders them; no CPU conversion. The renderer's GstVideoOverlay
- * sync handler embeds the sink into the NSView supplied through
- * airplay_set_video_view(). Audio plays via osxaudiosink.
+ * Rendering: the video pipeline is a GStreamer appsrc -> parser -> decoder
+ * -> converter -> sink chain embedded in an NSView (GstVideoOverlay).
+ * Audio plays via the app's own AUHAL output (gplfree/au_output.c).
  */
 
 #import <Cocoa/Cocoa.h>
@@ -35,9 +33,9 @@ extern "C" {
 #include "uxplay/lib/raop.h"
 #include "uxplay/lib/dnssd.h"
 #include "uxplay/lib/logger.h"
-#include "uxplay/lib/crypto.h"     /* get_random_bytes */
-#include "uxplay/renderers/video_renderer.h"
-#include "uxplay/renderers/audio_renderer.h"
+#include "gplfree/crypto.h"        /* get_random_bytes */
+#include "gplfree/video_renderer.h"
+#include "gplfree/audio_renderer.h"
 }
 
 /* ------------------------------------------------------------------ state */

@@ -26,7 +26,7 @@ pkg_check_modules(OPENSSL_PC REQUIRED openssl>=3.0.0)
 
 message(STATUS "GStreamer ${GST_VERSION}, libplist ${PLIST_VERSION}, openssl ${OPENSSL_PC_VERSION}")
 
-# ---- UxPlay core (vendored, GPLv3/LGPL-2.1+) -------------------------------
+# ---- UxPlay core (vendored, LGPL-2.1+; GPLv3 parts replaced by gplfree/) ---
 
 file(GLOB UXPLAY_LIB_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib/*.c)
 
@@ -41,18 +41,19 @@ set(UXPLAY_SOURCES
   uxplay/lib/playfair/omg_hax.c
   uxplay/lib/playfair/playfair.c
   uxplay/lib/playfair/sap_hash.c
-  uxplay/renderers/audio_renderer.c
-  uxplay/renderers/au_output.c
-  uxplay/renderers/video_renderer.c
+  gplfree/crypto.c
+  gplfree/audio_renderer.c
+  gplfree/au_output.c
+  gplfree/video_renderer.c
 )
 
 add_library(uxplaycore STATIC ${UXPLAY_SOURCES})
 
 target_include_directories(uxplaycore PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/gplfree
   ${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib
   ${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib/playfair
   ${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib/llhttp
-  ${CMAKE_CURRENT_SOURCE_DIR}/uxplay/renderers
   ${GST_INCLUDE_DIRS}
   ${PLIST_INCLUDE_DIRS}
   ${OPENSSL_PC_INCLUDE_DIRS}
