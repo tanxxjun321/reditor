@@ -18,8 +18,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APP=publish/AirMirror.app
-ENTITLEMENTS=entitlements-mas.plist
-PROFILE="${PROFILE:-native/airmirror.provisionprofile}"
+HELPER_ENTITLEMENTS=entitlements-mas.plist
+ENTITLEMENTS="$HELPER_ENTITLEMENTS"
+PROFILE="${PROFILE:-native/airmirror-mas.provisionprofile}"
 MAKE_PKG=0
 [[ "${1:-}" == "--pkg" ]] && MAKE_PKG=1
 
@@ -46,14 +47,36 @@ echo "签名证书: $SIGN_IDENTITY"
 if [[ "$PROFILE" != "none" ]]; then
     echo "profile:  $PROFILE"
     cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
+    # 把 profile 里的 application-identifier / team-identifier 合并进签名
+    # entitlements——缺失会导致 TestFlight 警告 90886。
+    # 团队 ID 固定为 5DF5Z5B263(profile 提取失败时也能工作)。
+    TEAM_ID=5DF5Z5B263
+    APP_ID="$TEAM_ID.com.airmirror.app"
+    ENTITLEMENTS=/tmp/airmirror-entitlements.$$.plist
+    cp entitlements-mas.plist "$ENTITLEMENTS"
+    /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $APP_ID" "$ENTITLEMENTS"
+    /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string $TEAM_ID" "$ENTITLEMENTS"
+    /usr/libexec/PlistBuddy -c "Add :keychain-access-groups array" "$ENTITLEMENTS"
+    /usr/libexec/PlistBuddy -c "Add :keychain-access-groups:0 string $TEAM_ID.*" "$ENTITLEMENTS"
 else
     echo "profile:  (跳过嵌入,纯沙盒功能测试)"
 fi
 
 # 先内后外:重签所有嵌套动态库与可执行文件(GStreamer/Homebrew 库的原始
-# 签名 Team ID 不同,必须统一为我们的分发证书)
+# 签名 Team ID 不同,必须统一为我们的分发证书)。
+# App Store 校验包内每个可执行文件(含 gst-plugin-scanner 等辅助进程)
+# 都必须带沙盒 entitlement。helper 只使用基础沙盒权限，不能继承主程序的
+# application-identifier，否则没有配套 profile 时会触发 TestFlight 警告 90885。
 find "$APP" -type f \( -name "*.dylib" -o -perm +111 \) | while read -r f; do
-    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$f" 2>/dev/null || true
+    case "$f" in
+        *.dylib)
+            codesign --force --timestamp --sign "$SIGN_IDENTITY" "$f" 2>/dev/null || true
+            ;;
+        *)
+            codesign --force --timestamp --entitlements "$HELPER_ENTITLEMENTS" \
+                --sign "$SIGN_IDENTITY" "$f" 2>/dev/null || true
+            ;;
+    esac
 done
 
 # 主 app 携带沙盒 entitlements

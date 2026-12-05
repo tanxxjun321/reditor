@@ -19,3 +19,6 @@ mac-x64:
 # notarytool 凭据名固定为 airmirror-notary(配置见 sign.sh 头部注释)
 sign:
 	./sign.sh publish/AirMirror.app
+
+sign-mas:
+	./sign-mas.sh --pkg
