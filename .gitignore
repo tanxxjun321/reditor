@@ -8,8 +8,12 @@ obj/
 
 # IDE
 .vs/
+.vscode/
 *.user
 *.suo
 
 # AirPlay native bridge
 native/build/
+
+# Local experiments & one-off test harnesses
+scratch/
