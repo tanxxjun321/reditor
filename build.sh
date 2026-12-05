@@ -45,6 +45,11 @@ make_app_bundle() { # $1 = RID 输出目录, $2 = app 名
     <!-- 本地网络权限:缺失时 macOS 不弹授权框且默认拒绝,出站 UDP(NTP 对时、
          音频重传)被 EHOSTUNREACH 拦截,而镜像入站流量不受影响,故障极难察觉 -->
     <key>NSLocalNetworkUsageDescription</key><string>AirMirror 需要通过本地网络与 iPhone 通信,用于 AirPlay 投屏的时钟同步与丢包重传。</string>
+    <!-- App Store 分类:工具类 -->
+    <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+    <!-- 出口合规:仅使用 HTTPS/系统加密与 AirPlay 标准 AES(豁免类别),
+         false = 不触发额外的出口合规审查问卷 -->
+    <key>ITSAppUsesNonExemptEncryption</key><false/>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
