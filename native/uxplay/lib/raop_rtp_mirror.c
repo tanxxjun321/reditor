@@ -640,6 +640,28 @@ raop_rtp_mirror_thread(void *arg)
                         /* drop connection */
                         conn_reset = true;
                         break;
+                    } else if ((unsigned short) width != stream_width || (unsigned short) height != stream_height) {
+                        /* mid-stream resolution change (device rotation), same as
+                         * the h264 branch below: notify the app so it rebuilds
+                         * the pipeline around the new stream (buffering packets
+                         * and replaying from the new SPS/PPS + IDR) instead of
+                         * letting the running decoder see a mid-stream SPS
+                         * change, which corrupts decoding until the next IDR. */
+                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO,
+                                   "raop_rtp_mirror: video size change %ux%u -> %ux%u",
+                                   stream_width, stream_height,
+                                   (unsigned short) width, (unsigned short) height);
+                        if (raop_rtp_mirror->callbacks.video_set_codec_and_size(raop_rtp_mirror->callbacks.cls, codec,
+                                                                                (unsigned short) width_source, (unsigned short) height_source,
+                                                                                (unsigned short) x_offset, (unsigned short) y_offset,
+                                                                                (unsigned short) width, (unsigned short) height)  < 0) {
+                            logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "failed to update video size");
+                            /* drop connection */
+                            conn_reset = true;
+                            break;
+                        }
+                        stream_width = (unsigned short) width;
+                        stream_height = (unsigned short) height;
                     }
                     unsigned char vps_start_code[] = { 0xa0, 0x00, 0x01, 0x00 };
                     unsigned char sps_start_code[] = { 0xa1, 0x00, 0x01, 0x00 };
