@@ -85,6 +85,12 @@ void  airplay_get_stats(unsigned long long *frames, unsigned long long *bytes);
 void  airplay_show_notification(const char *title, const char *body);
 
 /*
+ * Show the standard macOS About panel using the packaged AirMirror icon.
+ * Safe to call from any thread.
+ */
+void airplay_show_about(void);
+
+/*
  * Hide the mouse cursor until the user moves it (NSCursor
  * setHiddenUntilMouseMoves:). Used when the overlay chrome auto-hides
  * during mirroring, e.g. in fullscreen. macOS no-op safe to call anytime.

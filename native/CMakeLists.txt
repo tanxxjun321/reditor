@@ -84,7 +84,8 @@ target_include_directories(airplaybridge PRIVATE
   ${GST_INCLUDE_DIRS}
 )
 target_link_libraries(airplaybridge PRIVATE uxplaycore
-  "-framework Cocoa" "-framework CoreAudio" "-framework AudioToolbox" "-framework UserNotifications")
+  "-framework Cocoa" "-framework CoreAudio" "-framework AudioToolbox" "-framework UserNotifications"
+  "-framework IOKit")
 set_target_properties(airplaybridge PROPERTIES
   OUTPUT_NAME "airplaybridge"
   PREFIX "lib"

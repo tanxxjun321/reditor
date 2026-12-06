@@ -233,6 +233,9 @@ public partial class MainWindow : Window {
         }
     }
 
+    /// <summary>从 macOS 应用菜单打开现有设置面板。</summary>
+    internal void OpenSettings() => SettingsButton.Flyout?.ShowAt(SettingsButton);
+
     private void OnApplySettings(object? sender, RoutedEventArgs e) {
         var name = DeviceNameBox.Text?.Trim();
 

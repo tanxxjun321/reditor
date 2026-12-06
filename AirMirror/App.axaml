@@ -1,8 +1,24 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="AirMirror.App"
+             Name="AirMirror"
              RequestedThemeVariant="Default">
              <!-- "Default" ThemeVariant follows system theme variant. "Dark" or "Light" are other available options. -->
+
+    <!-- macOS 应用菜单:只保留产品自身功能,不显示 Avalonia 的关于页和默认菜单。 -->
+    <NativeMenu.Menu>
+        <NativeMenu>
+            <NativeMenuItem Header="关于 AirMirror" Click="OnAboutClicked"/>
+            <NativeMenuItemSeparator/>
+            <NativeMenuItem Header="设置…" Gesture="Cmd+," Click="OnSettingsClicked"/>
+            <NativeMenuItemSeparator/>
+            <NativeMenuItem Header="隐藏 AirMirror" Gesture="Cmd+H" Click="OnHideClicked"/>
+            <NativeMenuItem Header="隐藏其他" Gesture="Alt+Cmd+H" Click="OnHideOthersClicked"/>
+            <NativeMenuItem Header="全部显示" Click="OnShowAllClicked"/>
+            <NativeMenuItemSeparator/>
+            <NativeMenuItem Header="退出 AirMirror" Gesture="Cmd+Q" Click="OnQuitClicked"/>
+        </NativeMenu>
+    </NativeMenu.Menu>
 
     <Application.Resources>
         <!-- ============================================================ -->

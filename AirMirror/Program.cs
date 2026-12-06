@@ -15,6 +15,8 @@ class Program {
     public static AppBuilder BuildAvaloniaApp()
         => AppBuilder.Configure<App>()
             .UsePlatformDetect()
+            // 应用菜单由 App.axaml 完整声明,不再追加 Avalonia 的默认菜单项。
+            .With(new MacOSPlatformOptions { DisableDefaultApplicationMenuItems = true })
 #if DEBUG
             .WithDeveloperTools()
 #endif

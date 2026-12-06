@@ -14,6 +14,7 @@
 #import <Cocoa/Cocoa.h>
 #import <UserNotifications/UserNotifications.h>
 #include <CoreAudio/CoreAudio.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 
 #include <atomic>
 #include <cmath>
@@ -55,6 +56,8 @@ static guint              g_audio_watch0 = 0;
 static guint              g_audio_watch1 = 0;
 
 static std::atomic<int>   g_open_connections{0};
+static std::mutex         g_display_sleep_mtx;
+static IOPMAssertionID    g_display_sleep_assertion = kIOPMNullAssertionID;
 static uint64_t           g_clock_offset = 0;    /* remote->local NTP offset   */
 static double             g_volume = 1.0;        /* client-driven linear volume */
 static double             g_user_gain = 1.0;     /* app-side gain multiplier    */
@@ -95,6 +98,25 @@ static std::atomic<uint64_t> g_stat_bytes{0};
 static void emit(ap_event_t ev, const char *info = nullptr, int w = 0, int h = 0) {
     ap_event_cb cb = g_event_cb;
     if (cb) cb(g_event_ctx, ev, info, w, h);
+}
+
+/* Keep the display awake only while at least one AirPlay client is connected.
+ * This inhibits idle display sleep, not a user-initiated sleep or lid close. */
+static void set_display_sleep_inhibited(bool inhibited) {
+    std::lock_guard<std::mutex> lk(g_display_sleep_mtx);
+    if (inhibited) {
+        if (g_display_sleep_assertion != kIOPMNullAssertionID) return;
+        IOReturn rc = IOPMAssertionCreateWithName(
+            kIOPMAssertPreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
+            CFSTR("AirMirror is actively mirroring"), &g_display_sleep_assertion);
+        if (rc != kIOReturnSuccess) {
+            g_display_sleep_assertion = kIOPMNullAssertionID;
+            emit(AP_EV_LOG, "failed to inhibit idle display sleep");
+        }
+    } else if (g_display_sleep_assertion != kIOPMNullAssertionID) {
+        IOPMAssertionRelease(g_display_sleep_assertion);
+        g_display_sleep_assertion = kIOPMNullAssertionID;
+    }
 }
 
 static void bridge_log_callback(void *cls, int level, const char *msg) {
@@ -478,6 +500,7 @@ extern "C" {
 static void cb_conn_init(void *cls) {
     (void) cls;
     g_open_connections++;
+    if (g_open_connections == 1) set_display_sleep_inhibited(true);
     g_stat_frames = 0;
     g_stat_bytes = 0;
     /* start each session at full volume: the client drives it down to its
@@ -491,6 +514,7 @@ static void cb_conn_destroy(void *cls) {
     (void) cls;
     if (g_open_connections > 0) g_open_connections--;
     if (g_open_connections == 0) {
+        set_display_sleep_inhibited(false);
         g_clock_offset = 0;
         g_stale_since_ns = 0;
         /* 同 audio_start_cb:收敛到 GLib 线程执行,见上方注释 */
@@ -1065,6 +1089,7 @@ extern "C" void airplay_stop(void) {
         g_have_geom = false;
         g_last_is_h265 = false;
     }
+    set_display_sleep_inhibited(false);
     emit(AP_EV_STOPPED);
 }
 
@@ -1199,6 +1224,22 @@ extern "C" void airplay_set_volume(double gain) {
     if (gain > 3.0) gain = 3.0;
     g_user_gain = gain;
     apply_volume();
+}
+
+/* ------------------------------------------------------------- about */
+
+extern "C" void airplay_show_about(void) {
+    void (^show)(void) = ^{
+        @autoreleasepool {
+            /* Use the packaged product icon rather than the framework/default icon. */
+            NSString *path = [NSBundle.mainBundle pathForResource:@"AppIcon" ofType:@"icns"];
+            NSImage *icon = path ? [[NSImage alloc] initWithContentsOfFile:path] : nil;
+            if (icon) NSApplication.sharedApplication.applicationIconImage = icon;
+            [NSApplication.sharedApplication orderFrontStandardAboutPanel:nil];
+        }
+    };
+    if ([NSThread isMainThread]) show();
+    else dispatch_async(dispatch_get_main_queue(), show);
 }
 
 /* ------------------------------------------------------------- cursor */
