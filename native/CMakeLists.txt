@@ -84,9 +84,28 @@ target_include_directories(airplaybridge PRIVATE
   ${GST_INCLUDE_DIRS}
 )
 target_link_libraries(airplaybridge PRIVATE uxplaycore
-  "-framework Cocoa" "-framework CoreAudio" "-framework AudioToolbox" "-framework UserNotifications"
+  "-framework Cocoa" "-framework QuartzCore" "-framework CoreAudio" "-framework AudioToolbox" "-framework UserNotifications"
   "-framework IOKit")
 set_target_properties(airplaybridge PROPERTIES
   OUTPUT_NAME "airplaybridge"
   PREFIX "lib"
 )
+
+# ---- focused native regression tests ---------------------------------------
+
+option(AIRMIRROR_BUILD_TESTS "Build AirMirror native regression tests" OFF)
+if(AIRMIRROR_BUILD_TESTS)
+  enable_testing()
+  add_executable(rebuild_blankout_test tests/rebuild_blankout_test.mm)
+  target_include_directories(rebuild_blankout_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${GST_INCLUDE_DIRS}
+  )
+  target_link_libraries(rebuild_blankout_test PRIVATE uxplaycore
+    "-framework Cocoa" "-framework QuartzCore" "-framework CoreAudio" "-framework CoreFoundation"
+    "-framework AudioToolbox" "-framework UserNotifications" "-framework IOKit")
+  add_test(NAME rebuild_blankout_test COMMAND rebuild_blankout_test)
+  add_test(NAME rebuild_blankout_glimagesink_test COMMAND rebuild_blankout_test)
+  set_tests_properties(rebuild_blankout_glimagesink_test PROPERTIES
+    ENVIRONMENT "AIRMIRROR_TEST_SINK=glimagesink")
+endif()

@@ -16,6 +16,7 @@
 #include <gst/gst.h>
 #include <gst/app/gstappsrc.h>
 #include <gst/video/videooverlay.h>
+#include <gst/video/video.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -34,6 +35,7 @@ static const char codec_caps_h265[] =
 struct video_renderer_s {
     GstElement *pipeline;
     GstElement *appsrc;
+    GstElement *sink;
     GstBus *bus;
     int id;
 };
@@ -421,6 +423,13 @@ void video_renderer_init(logger_t *render_logger, const char *server_name,
 
         char sink_name[96];
         snprintf(sink_name, sizeof(sink_name), "%s_%s", videosink, codec_names[i]);
+        slot[i]->sink = gst_bin_get_by_name(GST_BIN(slot[i]->pipeline), sink_name);
+        if (slot[i]->sink) {
+            /* BaseSink retains only a reference to the latest sample. This lets
+             * the bridge preserve the last picture across a renderer rebuild
+             * without copying every frame. */
+            g_object_set(slot[i]->sink, "enable-last-sample", TRUE, NULL);
+        }
         attach_probes(slot[i], sink_name);
 
         slot[i]->bus = gst_element_get_bus(slot[i]->pipeline);
@@ -448,6 +457,7 @@ static void destroy_instance(video_renderer_t *r) {
         gst_element_get_state(r->pipeline, &state, NULL, 1000 * GST_MSECOND);
     }
     if (r->appsrc) gst_object_unref(r->appsrc);
+    if (r->sink) gst_object_unref(r->sink);
     if (r->bus) gst_object_unref(r->bus);
     gst_object_unref(r->pipeline);
     free(r);
@@ -591,6 +601,65 @@ uint64_t video_renderer_render_buffer_replay(unsigned char *data, int *data_len,
      * the reference chain survives, and live frames keep their sync */
     if (!data_len || *data_len <= 0 || data[0]) return 0;
     return push_buffer(data, data_len, NULL, 0);
+}
+
+/* Copy the most recently presented frame as tightly packed RGBA pixels.
+ * Called only on renderer rebuild, so the conversion cost is off the normal
+ * per-frame path. The caller owns the returned malloc'd buffer. */
+unsigned char *video_renderer_copy_last_frame_rgba(int *width, int *height) {
+    if (!renderer || !renderer->sink || !width || !height) return NULL;
+    /* glimagesink is a GstGLImageSinkBin, not a GstBaseSink. Both it and
+     * plain base sinks expose last-sample as a boxed property; using the
+     * property avoids an invalid GST_BASE_SINK cast on the bin wrapper. */
+    if (!g_object_class_find_property(G_OBJECT_GET_CLASS(renderer->sink),
+                                      "last-sample")) return NULL;
+    GstSample *last = NULL;
+    g_object_get(renderer->sink, "last-sample", &last, NULL);
+    if (!last) return NULL;
+
+    GstCaps *rgba_caps = gst_caps_new_simple("video/x-raw", "format",
+                                              G_TYPE_STRING, "RGBA", NULL);
+    GError *error = NULL;
+    GstSample *converted = gst_video_convert_sample(last, rgba_caps,
+                                                     1 * GST_SECOND, &error);
+    gst_caps_unref(rgba_caps);
+    gst_sample_unref(last);
+    if (!converted) {
+        logger_log(logger, LOGGER_ERR, "could not retain last video frame: %s",
+                   error ? error->message : "conversion failed");
+        g_clear_error(&error);
+        return NULL;
+    }
+
+    GstVideoInfo info;
+    if (!gst_video_info_from_caps(&info, gst_sample_get_caps(converted))) {
+        gst_sample_unref(converted);
+        return NULL;
+    }
+    GstVideoFrame frame;
+    if (!gst_video_frame_map(&frame, &info, gst_sample_get_buffer(converted),
+                             GST_MAP_READ)) {
+        gst_sample_unref(converted);
+        return NULL;
+    }
+
+    int w = GST_VIDEO_INFO_WIDTH(&info);
+    int h = GST_VIDEO_INFO_HEIGHT(&info);
+    size_t row_bytes = (size_t) w * 4;
+    unsigned char *pixels = malloc(row_bytes * (size_t) h);
+    if (pixels) {
+        for (int y = 0; y < h; y++) {
+            memcpy(pixels + (size_t) y * row_bytes,
+                   (const unsigned char *) GST_VIDEO_FRAME_PLANE_DATA(&frame, 0)
+                       + (size_t) y * GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0),
+                   row_bytes);
+        }
+        *width = w;
+        *height = h;
+    }
+    gst_video_frame_unmap(&frame);
+    gst_sample_unref(converted);
+    return pixels;
 }
 
 /* ------------------------------------------------------------------ misc */

@@ -419,9 +419,50 @@ static void flush_pending_video() {
     }
 }
 
+/* Capture the last presented frame before tearing down its GL layer. Keeping
+ * that frame on the existing cover avoids a black/uninitialized gap while the
+ * replacement pipeline waits for its first decoded buffer. */
+static void release_last_frame_pixels(void *, const void *data, size_t) {
+    free((void *) data);
+}
+
+static void preserve_last_video_frame() {
+    if (!g_video_frames_seen.load() || !g_cover_view) return;
+    int width = 0, height = 0;
+    unsigned char *pixels = video_renderer_copy_last_frame_rgba(&width, &height);
+    if (!pixels) return;
+
+    CGColorSpaceRef color_space = CGColorSpaceCreateDeviceRGB();
+    if (!color_space) {
+        free(pixels);
+        return;
+    }
+    size_t size = (size_t) width * (size_t) height * 4;
+    CGDataProviderRef provider = CGDataProviderCreateWithData(
+        nullptr, pixels, size, release_last_frame_pixels);
+    CGImageRef image = provider
+        ? CGImageCreate(width, height, 8, 32, (size_t) width * 4, color_space,
+                        kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big,
+                        provider, nullptr, false, kCGRenderingIntentDefault)
+        : nullptr;
+    if (provider) CGDataProviderRelease(provider);  /* also frees pixels when done */
+    CGColorSpaceRelease(color_space);
+    if (!image) return;
+
+    void (^show)(void) = ^{
+        g_cover_view.layer.contentsGravity = kCAGravityResizeAspect;
+        g_cover_view.layer.contents = (__bridge id) image;
+        g_cover_view.hidden = NO;
+    };
+    if ([NSThread isMainThread]) show();
+    else dispatch_sync(dispatch_get_main_queue(), show);
+    CGImageRelease(image);  /* CALayer retains its contents */
+}
+
 /* Stop, destroy and recreate the mirror pipeline, then re-select the codec
  * with the most recent geometry. Must run on the GLib loop thread. */
 static void rebuild_video_pipeline() {
+    preserve_last_video_frame();
     /* step logs: a rebuild that hangs (observed once after a stalled
      * connection) takes the whole GLib loop with it — these show where */
     emit(AP_EV_LOG, "rebuild: stopping renderer");
@@ -799,6 +840,7 @@ static void on_first_video_frame(void *ctx) {
     g_video_frames_seen = true;
     dispatch_async(dispatch_get_main_queue(), ^{
         g_cover_view.hidden = YES;
+        g_cover_view.layer.contents = nil;  /* release the retained rebuild frame */
     });
 }
 

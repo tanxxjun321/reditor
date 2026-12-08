@@ -75,6 +75,11 @@ uint64_t video_renderer_render_buffer(unsigned char *data, int *data_len,
 uint64_t video_renderer_render_buffer_replay(unsigned char *data, int *data_len,
                                              int *nal_count, uint64_t *ntp_time);
 
+/* Copy the last sample presented by the active sink as tightly packed RGBA
+ * (width * 4 bytes per row). Used to retain the picture during a rebuild.
+ * Returns a malloc'd buffer owned by the caller, or NULL if unavailable. */
+unsigned char *video_renderer_copy_last_frame_rgba(int *width, int *height);
+
 /* Select the codec pipeline and start playback. geometry is only logged.
  * Returns 0 on success (or when the codec was already active), -1 when the
  * requested codec is unavailable or another codec is already active. */
