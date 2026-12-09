@@ -18,8 +18,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APP=publish/AirMirror.app
-HELPER_ENTITLEMENTS=entitlements-mas.plist
-ENTITLEMENTS="$HELPER_ENTITLEMENTS"
+HELPER_ENTITLEMENTS=entitlements-mas-helper.plist
+ENTITLEMENTS=entitlements-mas.plist
 PROFILE="${PROFILE:-native/airmirror-mas.provisionprofile}"
 MAKE_PKG=0
 [[ "${1:-}" == "--pkg" ]] && MAKE_PKG=1
@@ -65,8 +65,9 @@ fi
 # 先内后外:重签所有嵌套动态库与可执行文件(GStreamer/Homebrew 库的原始
 # 签名 Team ID 不同,必须统一为我们的分发证书)。
 # App Store 校验包内每个可执行文件(含 gst-plugin-scanner 等辅助进程)
-# 都必须带沙盒 entitlement。helper 只使用基础沙盒权限，不能继承主程序的
-# application-identifier，否则没有配套 profile 时会触发 TestFlight 警告 90885。
+# 都必须带沙盒 entitlement。helper 只保留基础沙盒权限，不继承主 App 的
+# network.server/client 或 application-identifier，避免无对应功能的权限声明
+# 以及没有配套 profile 时触发 TestFlight 警告 90885。
 find "$APP" -type f \( -name "*.dylib" -o -perm +111 \) | while read -r f; do
     case "$f" in
         *.dylib)

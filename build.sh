@@ -37,8 +37,8 @@ make_app_bundle() { # $1 = RID 输出目录, $2 = app 名
     <key>CFBundleName</key><string>$2</string>
     <key>CFBundleDisplayName</key><string>$2</string>
     <key>CFBundleIdentifier</key><string>com.airmirror.app</string>
-    <key>CFBundleVersion</key><string>5</string>
-    <key>CFBundleShortVersionString</key><string>1.0.5</string>
+    <key>CFBundleVersion</key><string>107</string>
+    <key>CFBundleShortVersionString</key><string>1.0.7</string>
     <key>CFBundleExecutable</key><string>AirMirror</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
