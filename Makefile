@@ -1,10 +1,15 @@
-.PHONY: run build mac mac-x64 bridge sign
+.PHONY: run build mac mac-x64 bridge test-bridge sign
 
 run: bridge
 	dotnet run --project AirMirror
 
 bridge:
 	./native/build.sh
+
+test-bridge:
+	cmake -S native -B native/build-tests -DCMAKE_BUILD_TYPE=Debug -DAIRMIRROR_BUILD_TESTS=ON
+	cmake --build native/build-tests -j4
+	ctest --test-dir native/build-tests --output-on-failure
 
 build:
 	./build.sh

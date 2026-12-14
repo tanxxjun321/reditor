@@ -37,6 +37,7 @@ extern "C" {
 #include "gplfree/crypto.h"        /* get_random_bytes */
 #include "gplfree/video_renderer.h"
 #include "gplfree/audio_renderer.h"
+#include "gplfree/au_output.h"
 }
 
 /* ------------------------------------------------------------------ state */
@@ -59,13 +60,23 @@ static std::atomic<int>   g_open_connections{0};
 static std::mutex         g_display_sleep_mtx;
 static IOPMAssertionID    g_display_sleep_assertion = kIOPMNullAssertionID;
 static uint64_t           g_clock_offset = 0;    /* remote->local NTP offset   */
-static double             g_volume = 1.0;        /* client-driven linear volume */
-static double             g_user_gain = 1.0;     /* app-side gain multiplier    */
+static std::mutex         g_clock_mtx;
+static std::atomic<double> g_volume{1.0};        /* client-driven linear volume */
+static std::atomic<double> g_user_gain{1.0};     /* app-side gain multiplier    */
 
-static void apply_volume() {
-    double v = g_volume * g_user_gain;
+/* Serializes encoded-audio input with renderer stop/restart/destruction.
+ * Volume changes also take this lock because they touch pipeline elements. */
+static std::mutex         g_audio_renderer_mtx;
+
+static void apply_volume_locked() {
+    double v = g_volume.load() * g_user_gain.load();
     if (v < 0.0) v = 0.0;
     audio_renderer_set_volume(v);   /* renderer clamps to <= 10.0 */
+}
+
+static void apply_volume() {
+    std::lock_guard<std::mutex> lk(g_audio_renderer_mtx);
+    apply_volume_locked();
 }
 
 static bool               g_audio_sync = true;
@@ -80,8 +91,9 @@ static void              *g_video_view = nullptr; /* NSView* from Avalonia     *
 static NSView            *g_cover_view = nil;     /* black cover over the sink */
 static std::atomic<bool>  g_video_frames_seen{false};
 static std::string        g_server_name;
+static std::string        g_audio_sink_name;
 
-static unsigned char      g_audio_ct = 0;         /* active stream's codec      */
+static std::atomic<unsigned char> g_audio_ct{0};  /* active stream's codec      */
 static std::atomic<bool>  g_audio_active{false};
 static std::atomic<unsigned> g_audio_restart_src{0};  /* 去抖:有pending的重启任务 */
 
@@ -192,8 +204,19 @@ static void clock_offset_adopt(uint64_t remote, uint64_t local) {
     g_clock_offset = (uint64_t) ((int64_t) local - (int64_t) remote);
 }
 
+static void clock_offset_reset() {
+    std::lock_guard<std::mutex> lk(g_clock_mtx);
+    g_clock_offset = 0;
+}
+
+static void clock_offset_adjust(uint64_t delta) {
+    std::lock_guard<std::mutex> lk(g_clock_mtx);
+    g_clock_offset += delta;
+}
+
 /* Maps the packet's remote timestamp to the local clock domain in place. */
 static void map_pts(uint64_t *remote, uint64_t local) {
+    std::lock_guard<std::mutex> lk(g_clock_mtx);
     if (!g_clock_offset)
         clock_offset_adopt(*remote, local);
     uint64_t pts = *remote + g_clock_offset;
@@ -218,16 +241,19 @@ static void map_pts(uint64_t *remote, uint64_t local) {
  * default_output_changed_cb 跑在 CoreAudio 通知线程,两者可并发
  * stop/start 同一管线,正是该死锁的调用形态。 */
 static gboolean audio_start_cb(gpointer) {
+    std::lock_guard<std::mutex> lk(g_audio_renderer_mtx);
     if (g_running) {
-        audio_renderer_start(&g_audio_ct);
+        unsigned char ct = g_audio_ct.load();
+        audio_renderer_start(&ct);
         g_audio_active = true;
-        apply_volume();
+        apply_volume_locked();
     }
     return G_SOURCE_REMOVE;
 }
 
 static gboolean audio_restart_cb(gpointer) {
     g_audio_restart_src = 0;
+    std::lock_guard<std::mutex> lk(g_audio_renderer_mtx);
     if (g_running && g_audio_active) {
         emit(AP_EV_LOG, "default audio output changed; restarting audio renderer");
         audio_renderer_stop();
@@ -235,16 +261,39 @@ static gboolean audio_restart_cb(gpointer) {
          * 默认设备变化),销毁后由 start 重建绑定到新设备;osxaudiosink
          * 模式下为 no-op */
         audio_renderer_rebind_output();
-        audio_renderer_start(&g_audio_ct);
-        apply_volume();
+        unsigned char ct = g_audio_ct.load();
+        audio_renderer_start(&ct);
+        apply_volume_locked();
     }
     return G_SOURCE_REMOVE;
 }
 
 static gboolean audio_stop_cb(gpointer) {
+    std::lock_guard<std::mutex> lk(g_audio_renderer_mtx);
     audio_renderer_stop();
     g_audio_active = false;
     return G_SOURCE_REMOVE;
+}
+
+/* Audio errors must not take the video pipeline down with them. Recreate both
+ * audio format slots, then resume the format that was active before the bus
+ * error. Must run on the GLib loop thread. */
+static void rebuild_audio_renderer() {
+    std::lock_guard<std::mutex> lk(g_audio_renderer_mtx);
+    bool resume = g_running && g_audio_active;
+    unsigned char ct = g_audio_ct.load();
+    g_audio_active = false;
+
+    audio_renderer_stop();
+    audio_renderer_destroy();
+    audio_renderer_init(g_logger, g_audio_sink_name.c_str(),
+                        &g_audio_sync, &g_video_sync, "");
+
+    if (resume && (ct == 2 || ct == 8)) {
+        audio_renderer_start(&ct);
+        g_audio_active = true;
+    }
+    apply_volume_locked();
 }
 
 /* osxaudiosink binds the output device when the pipeline opens and does NOT
@@ -287,19 +336,25 @@ static const AudioObjectPropertyAddress kDefaultOutputAddr = {
  * overridable via AIRMIRROR_DECODER for A/B comparison. */
 
 /* video packets buffered while the pipeline is rebuilt (rotation) */
+#define AP_MAX_PENDING_VIDEO_BYTES   (64ULL * 1024ULL * 1024ULL)
+#define AP_MAX_PENDING_VIDEO_SPAN_NS 2000000000ULL
+
 struct PendingPacket {
     std::vector<unsigned char> data;
     int      nal_count = 0;
     uint64_t pts       = 0;    /* already mapped to local time */
 };
-static std::mutex           g_video_mtx;          /* guards the four below   */
+static std::mutex           g_video_mtx;          /* guards video input state below */
+static std::mutex           g_video_renderer_mtx; /* serializes input and teardown */
 static std::vector<PendingPacket> g_pending_video;
+static size_t               g_pending_video_bytes = 0;
 static bool                 g_have_geom = false;
 static video_geometry_t     g_last_geom = {};
 static bool                 g_last_is_h265 = false;   /* 当前会话的 codec,重建时要选回同一 codec 的 renderer */
 static unsigned short       g_last_audio_seq = 0;     /* 上个音频包 seqnum,断档检测用(仅 raop 线程访问) */
 static bool                 g_have_audio_seq = false;
 static std::atomic<bool>    g_video_rebuilding{false};
+static std::atomic<bool>    g_video_buffer_overflow{false};
 static std::atomic<bool>    g_rebuild_scheduled{false};
 static std::atomic<bool>    g_reset_clock_on_rebuild{false};
 
@@ -310,6 +365,8 @@ static std::atomic<bool>    g_reset_clock_on_rebuild{false};
  * re-dials promptly instead of the mirror sitting frozen for minutes. */
 #define AP_DEAD_NS 15000000000LL
 static std::atomic<uint64_t> g_last_activity_ns{0};   /* any client traffic: video, audio, NTP */
+static std::atomic<bool> g_mirror_video_started{false};
+static std::atomic<bool> g_mirror_video_running{false};
 
 /* Stale-stream watchdog. After a sender-initiated pause/resume the client
  * can resume with its video timeline anchored seconds in the past, then
@@ -338,6 +395,23 @@ static gboolean dead_conn_watchdog_cb(void *) {
         g_last_activity_ns = 0;   /* fire once */
         emit(AP_EV_LOG, "no client traffic for 15s; dropping stalled connection");
         raop_remove_known_connections(g_raop);
+        return G_SOURCE_CONTINUE;
+    }
+    /* NTP can remain healthy after the mirror TCP receive thread has exited.
+     * Track that thread explicitly instead of letting the global keepalive
+     * hide a permanently frozen video channel. Static screens are unaffected:
+     * this checks thread state, not whether new frames keep arriving. */
+    if (g_open_connections > 0 && g_mirror_video_started.load()
+        && !g_mirror_video_running.load()) {
+        g_mirror_video_started = false;  /* fire once until a stream restarts */
+        emit(AP_EV_LOG, "mirror video thread stopped; dropping stalled connection");
+        raop_remove_known_connections(g_raop);
+        return G_SOURCE_CONTINUE;
+    }
+    if (g_video_buffer_overflow.exchange(false)) {
+        emit(AP_EV_LOG, "video rebuild buffer overflow; dropping connection to restore a clean keyframe");
+        if (g_open_connections > 0) raop_remove_known_connections(g_raop);
+        return G_SOURCE_CONTINUE;
     }
     int64_t stale_since = g_stale_since_ns.load();
     if (stale_since && g_open_connections > 0
@@ -374,11 +448,20 @@ static void start_video_renderer() {
     if (!decoder || !*decoder) decoder = "avdec_h264 max-threads=1";
     /* avdec outputs system memory, so the converter is always videoconvert
      * (a no-op passthrough for NV12; glcolorconvert only links GLMemory) */
+    char sink_options[160];
+    if (g_audio_sink_name == "auhal") {
+        snprintf(sink_options, sizeof(sink_options),
+                 " qos=false max-lateness=-1 render-delay=%llu",
+                 au_output_prefill_ns());
+    } else {
+        snprintf(sink_options, sizeof(sink_options),
+                 " qos=false max-lateness=-1");
+    }
     video_renderer_init(g_logger, g_server_name.c_str(), flips,
                         "h264parse", /* rtp_pipeline */ "",
                         /* decoder */ decoder,
                         /* converter */ "videoconvert",
-                        sink, /* sink options */ " qos=false max-lateness=-1",
+                        sink, /* sink options */ sink_options,
                         /* fullscreen */ false, g_video_sync,
                         /* h265 */ true, /* coverart */ false,
                         /* playbin_version */ 3, /* uri */ nullptr);
@@ -390,6 +473,7 @@ static void start_video_renderer() {
 /* Push the packets buffered during a rebuild into the fresh pipeline.
  * Must run after the new pipeline is PLAYING. */
 static void flush_pending_video() {
+    std::lock_guard<std::mutex> renderer_lk(g_video_renderer_mtx);
     for (;;) {
         std::vector<PendingPacket> pending;
         {
@@ -402,6 +486,7 @@ static void flush_pending_video() {
                 return;
             }
             pending.swap(g_pending_video);
+            g_pending_video_bytes = 0;
         }
         /* replay without timestamps: the frames predate the new pipeline's
          * base time; the sink presents them immediately (fast catch-up, no
@@ -428,6 +513,7 @@ static void release_last_frame_pixels(void *, const void *data, size_t) {
 
 static void preserve_last_video_frame() {
     if (!g_video_frames_seen.load() || !g_cover_view) return;
+    NSView *cover = g_cover_view;
     int width = 0, height = 0;
     unsigned char *pixels = video_renderer_copy_last_frame_rgba(&width, &height);
     if (!pixels) return;
@@ -449,19 +535,25 @@ static void preserve_last_video_frame() {
     CGColorSpaceRelease(color_space);
     if (!image) return;
 
-    void (^show)(void) = ^{
-        g_cover_view.layer.contentsGravity = kCAGravityResizeAspect;
-        g_cover_view.layer.contents = (__bridge id) image;
-        g_cover_view.hidden = NO;
-    };
-    if ([NSThread isMainThread]) show();
-    else dispatch_sync(dispatch_get_main_queue(), show);
-    CGImageRelease(image);  /* CALayer retains its contents */
+    /* Never synchronously wait for the main thread here: airplay_stop() runs
+     * on that thread and joins the GLib loop. A synchronous dispatch would
+     * deadlock if stop arrived while a rebuild was preserving this frame.
+     * Capture this specific cover so a late block cannot target a replacement
+     * view, and retain the image until the asynchronous update has run. */
+    CGImageRef retained_image = CGImageRetain(image);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        cover.layer.contentsGravity = kCAGravityResizeAspect;
+        cover.layer.contents = (__bridge id) retained_image;
+        cover.hidden = NO;
+        CGImageRelease(retained_image);
+    });
+    CGImageRelease(image);
 }
 
 /* Stop, destroy and recreate the mirror pipeline, then re-select the codec
  * with the most recent geometry. Must run on the GLib loop thread. */
 static void rebuild_video_pipeline() {
+    std::lock_guard<std::mutex> renderer_lk(g_video_renderer_mtx);
     preserve_last_video_frame();
     /* step logs: a rebuild that hangs (observed once after a stalled
      * connection) takes the whole GLib loop with it — these show where */
@@ -513,9 +605,10 @@ static gboolean rebuild_video_cb(gpointer) {
     if (g_video_watch) { g_source_remove(g_video_watch); g_video_watch = 0; }
     rebuild_video_pipeline();
     if (g_reset_clock_on_rebuild.exchange(false)) {
-        g_clock_offset = 0;
+        clock_offset_reset();
         std::lock_guard<std::mutex> lk(g_video_mtx);
         g_pending_video.clear();   /* buffered pts belong to the old clock */
+        g_pending_video_bytes = 0;
     }
     watch_active_renderer();
     flush_pending_video();         /* also clears g_video_rebuilding */
@@ -541,9 +634,12 @@ extern "C" {
 static void cb_conn_init(void *cls) {
     (void) cls;
     g_open_connections++;
+    g_mirror_video_started = false;
+    g_mirror_video_running = false;
     if (g_open_connections == 1) set_display_sleep_inhibited(true);
     g_stat_frames = 0;
     g_stat_bytes = 0;
+    video_renderer_reset_stats();
     /* start each session at full volume: the client drives it down to its
      * own preference right after connecting. Without this, the -30 dB
      * fade-out an iPhone sends on disconnect would persist silently. */
@@ -556,11 +652,18 @@ static void cb_conn_destroy(void *cls) {
     if (g_open_connections > 0) g_open_connections--;
     if (g_open_connections == 0) {
         set_display_sleep_inhibited(false);
-        g_clock_offset = 0;
+        clock_offset_reset();
         g_stale_since_ns = 0;
+        g_mirror_video_started = false;
+        g_mirror_video_running = false;
+        g_video_buffer_overflow = false;
         /* 同 audio_start_cb:收敛到 GLib 线程执行,见上方注释 */
         if (g_loop) g_idle_add(audio_stop_cb, nullptr);
-        else { audio_renderer_stop(); g_audio_active = false; }
+        else {
+            std::lock_guard<std::mutex> lk(g_audio_renderer_mtx);
+            audio_renderer_stop();
+            g_audio_active = false;
+        }
         emit(AP_EV_DISCONNECTED);
     }
 }
@@ -572,6 +675,18 @@ static void cb_conn_reset(void *cls, int reason) {
     emit(AP_EV_ERROR, reason == 1 ? "lost connection with client"
                                   : "connection reset");
     request_video_rebuild(true);
+}
+
+static void cb_mirror_video_running(void *cls, bool running) {
+    (void) cls;
+    g_mirror_video_running = running;
+    if (running) {
+        g_mirror_video_started = true;
+    } else if (g_running && g_mirror_video_started.load()) {
+        /* Do not remove connections from this callback: it runs on the mirror
+         * thread itself. The GLib watchdog performs the actual teardown. */
+        emit(AP_EV_LOG, "mirror video receive thread exited");
+    }
 }
 
 static void cb_video_reset(void *cls, reset_type_t type) {
@@ -628,7 +743,11 @@ static int cb_video_set_codec_and_size(void *cls, video_codec_t codec,
         if (already)
             return 0;                       /* same size again (resume etc.) */
     }
-    int rc = video_renderer_choose_codec_and_size(false, is_h265, &geom);
+    int rc;
+    {
+        std::lock_guard<std::mutex> renderer_lk(g_video_renderer_mtx);
+        rc = video_renderer_choose_codec_and_size(false, is_h265, &geom);
+    }
     /* choose_codec 会销毁未选中的 renderer;把 bus watch 移到活动 renderer 上,
      * 否则 h265 会话的 need-context(窗口句柄)/尺寸变化消息全部丢失 */
     if (rc == 0 && g_loop)
@@ -670,18 +789,35 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
     {
         std::lock_guard<std::mutex> lk(g_video_mtx);
         if (g_video_rebuilding.load()) {
-            /* pipeline is being rebuilt for a new resolution: buffer instead
-             * of feeding new-size data into the old decoder */
-            if (g_pending_video.size() < 1024) {
-                PendingPacket p;
-                p.data.assign(data->data, data->data + data->data_len);
-                p.nal_count = data->nal_count;
-                p.pts = data->ntp_time_remote;
-                g_pending_video.push_back(std::move(p));
+            /* Bound both memory and buffered timeline. Overflowing an IPPP
+             * reference chain and then continuing produces corruption or a
+             * permanent freeze; drop the session instead so the client returns
+             * with SPS/PPS + IDR on a fresh connection. */
+            size_t packet_bytes = data->data_len > 0 ? (size_t) data->data_len : 0;
+            bool span_exceeded = !g_pending_video.empty()
+                && data->ntp_time_remote > g_pending_video.front().pts
+                && data->ntp_time_remote - g_pending_video.front().pts
+                    > AP_MAX_PENDING_VIDEO_SPAN_NS;
+            bool overflow = g_video_buffer_overflow.load()
+                || g_pending_video.size() >= 1024
+                || g_pending_video_bytes + packet_bytes > AP_MAX_PENDING_VIDEO_BYTES
+                || span_exceeded;
+            if (overflow) {
+                g_video_buffer_overflow = true;  /* watchdog drops the session */
+                g_pending_video.clear();
+                g_pending_video_bytes = 0;
+                return;
             }
+            PendingPacket p;
+            p.data.assign(data->data, data->data + data->data_len);
+            p.nal_count = data->nal_count;
+            p.pts = data->ntp_time_remote;
+            g_pending_video_bytes += p.data.size();
+            g_pending_video.push_back(std::move(p));
             return;
         }
     }
+    std::lock_guard<std::mutex> renderer_lk(g_video_renderer_mtx);
     int count = 0;
     uint64_t pts_mismatch = 0;
     do {
@@ -701,16 +837,28 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
                                                     &data->nal_count, &data->ntp_time_remote);
                 return;
             }
-            g_clock_offset += pts_mismatch;
+            clock_offset_adjust(pts_mismatch);
             data->ntp_time_remote += pts_mismatch;
         }
         count++;
     } while (pts_mismatch && count < 10);
 }
 
-static void cb_video_pause(void *cls)  { (void) cls; video_renderer_pause();  }
-static void cb_video_resume(void *cls) { (void) cls; video_renderer_resume(); }
-static void cb_video_flush(void *cls)  { (void) cls; video_renderer_flush();  }
+static void cb_video_pause(void *cls)  {
+    (void) cls;
+    std::lock_guard<std::mutex> lk(g_video_renderer_mtx);
+    video_renderer_pause();
+}
+static void cb_video_resume(void *cls) {
+    (void) cls;
+    std::lock_guard<std::mutex> lk(g_video_renderer_mtx);
+    video_renderer_resume();
+}
+static void cb_video_flush(void *cls)  {
+    (void) cls;
+    std::lock_guard<std::mutex> lk(g_video_renderer_mtx);
+    video_renderer_flush();
+}
 
 static void cb_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *data) {
     (void) cls; (void) ntp;
@@ -721,25 +869,31 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *da
      * 本回调只跑在 raop UDP 线程,两个静态状态无需加锁 */
     unsigned short seq = data->seqnum;
     uint16_t jump = (uint16_t) (seq - g_last_audio_seq);
-    if (g_have_audio_seq && jump > 8 && jump < 0x8000) {
+    bool discontinuity = g_have_audio_seq && jump > 8 && jump < 0x8000;
+    if (discontinuity)
         emit(AP_EV_LOG, "audio stream discontinuity, resetting output ring");
-        audio_renderer_reset_output();
-    }
     g_last_audio_seq = seq;
     g_have_audio_seq = true;
     uint64_t local = data->ntp_time_local ? data->ntp_time_local : get_local_time();
     map_pts(&data->ntp_time_remote, local);
     g_last_activity_ns.store(get_local_time());
+    std::lock_guard<std::mutex> lk(g_audio_renderer_mtx);
+    if (discontinuity) audio_renderer_reset_output();
     audio_renderer_render_buffer(data->data, &data->data_len, &data->seqnum,
                                  &data->ntp_time_remote);
 }
 
-static void cb_audio_flush(void *cls) { (void) cls; audio_renderer_flush(); }
+static void cb_audio_flush(void *cls) {
+    (void) cls;
+    std::lock_guard<std::mutex> lk(g_audio_renderer_mtx);
+    audio_renderer_flush();
+}
 
 static double cb_audio_set_client_volume(void *cls) {
     (void) cls;
     /* report current volume back to the client in AirPlay dB */
-    return g_volume <= 0.0 ? -144.0 : 20.0 * log10(g_volume);
+    double volume = g_volume.load();
+    return volume <= 0.0 ? -144.0 : 20.0 * log10(volume);
 }
 
 static void cb_audio_set_volume(void *cls, float volume) {
@@ -778,12 +932,13 @@ static void cb_audio_get_format(void *cls, unsigned char *ct, unsigned short *sp
         g_idle_add(audio_start_cb, nullptr);
         return;
     }
+    std::lock_guard<std::mutex> lk(g_audio_renderer_mtx);
     audio_renderer_start(ct);
     g_audio_active = true;
     /* re-assert volume on the (re)started pipeline: audio_renderer_set_volume
      * is a no-op while no renderer is active, and a previous session's
      * fade-out leaves the volume element at ~0 */
-    apply_volume();
+    apply_volume_locked();
 }
 
 static void cb_report_client_request(void *cls, char *deviceid, char *model,
@@ -850,11 +1005,15 @@ static void loop_thread_fn() {
     guint dead_watch = g_timeout_add(1000, dead_conn_watchdog_cb, nullptr);
     while (g_running) {
         g_loop = g_main_loop_new(nullptr, FALSE);
-        g_video_watch  = video_renderer_listen(g_loop, 0);
+        /* The active codec may be H265; renderer 0 may already have been
+         * destroyed. Reattach to the actual active renderer on every loop. */
+        watch_active_renderer();
         g_audio_watch0 = audio_renderer_listen(g_loop, 0);
         g_audio_watch1 = audio_renderer_listen(g_loop, 1);
         g_main_loop_run(g_loop);   /* returns on pipeline error or stop */
 
+        bool audio_failed = audio_renderer_take_error();
+        bool video_failed = video_renderer_take_error();
         if (g_video_watch)  { g_source_remove(g_video_watch);  g_video_watch = 0; }
         if (g_audio_watch0) { g_source_remove(g_audio_watch0); g_audio_watch0 = 0; }
         if (g_audio_watch1) { g_source_remove(g_audio_watch1); g_audio_watch1 = 0; }
@@ -862,11 +1021,14 @@ static void loop_thread_fn() {
         g_loop = nullptr;
 
         if (g_running) {
-            /* video pipeline errored (uxplay's bus watch quits the loop):
-             * rebuild it and keep serving. 退避:若重建后管线又立刻报错,
-             * 全速重建会风暴式消耗线程/fd/GL 上下文,在内核或驱动状态不佳的
-             * 机器上足以拖垮整机(实测:带病音频栈的 M4 上 SoC watchdog 复位)。
-             * 最多每秒一次,直到管线稳定运行超过 10s 才重置。 */
+            /* Rebuild only the pipeline that failed. In particular, an audio
+             * error must not leave the audio renderer in READY while the old
+             * recovery path rebuilds only video. If an older/custom watch did
+             * not latch a type, retain the previous video-recovery fallback. */
+            if (!audio_failed && !video_failed) video_failed = true;
+
+            /* 退避:若重建后管线又立刻报错,全速重建会风暴式消耗线程/fd/GL
+             * 上下文,在内核或驱动状态不佳的机器上足以拖垮整机。 */
             static int64_t last_rebuild_ns = 0;
             int64_t now = get_local_time();
             if (last_rebuild_ns && now - last_rebuild_ns < 10 * 1000000000LL /* 10s */) {
@@ -874,9 +1036,16 @@ static void loop_thread_fn() {
                 g_usleep(G_USEC_PER_SEC);
             }
             last_rebuild_ns = get_local_time();
-            emit(AP_EV_ERROR, "video pipeline reset");
-            rebuild_video_pipeline();
-            g_clock_offset = 0;
+
+            if (audio_failed) {
+                emit(AP_EV_ERROR, "audio pipeline reset");
+                rebuild_audio_renderer();
+            }
+            if (video_failed) {
+                emit(AP_EV_ERROR, "video pipeline reset");
+                rebuild_video_pipeline();
+                clock_offset_reset();
+            }
         }
     }
     g_source_remove(dead_watch);
@@ -974,10 +1143,12 @@ extern "C" int airplay_start(const char *server_name, ap_event_cb cb, void *ctx)
      * audio_renderer.c 的 auhal 分支注释)。诊断时可设回 osxaudiosink */
     const char *asink = getenv("AIRMIRROR_AUDIO_SINK");
     if (!asink || !*asink) asink = "auhal";
-    audio_renderer_init(g_logger, asink, &g_audio_sync, &g_video_sync, "");
+    g_audio_sink_name = asink;
+    audio_renderer_init(g_logger, g_audio_sink_name.c_str(), &g_audio_sync, &g_video_sync, "");
     video_renderer_set_caps_callback(on_video_caps, nullptr);
     video_renderer_set_first_frame_callback(on_first_video_frame, nullptr);
     start_video_renderer();
+    video_renderer_reset_stats();
 
     AudioObjectAddPropertyListener(kAudioObjectSystemObject, &kDefaultOutputAddr,
                                    default_output_changed_cb, nullptr);
@@ -1027,6 +1198,7 @@ extern "C" int airplay_start(const char *server_name, ap_event_cb cb, void *ctx)
     cbs.conn_destroy = cb_conn_destroy;
     cbs.conn_feedback = cb_conn_feedback;
     cbs.conn_reset = cb_conn_reset;
+    cbs.mirror_video_running = cb_mirror_video_running;
     cbs.video_reset = cb_video_reset;
     cbs.video_set_codec_and_size = cb_video_set_codec_and_size;
     cbs.video_process = cb_video_process;
@@ -1102,11 +1274,18 @@ extern "C" void airplay_stop(void) {
         g_raop = nullptr;
     }
 
-    audio_renderer_stop();
-    audio_renderer_destroy();
-    video_renderer_stop();
-    video_renderer_destroy();
+    {
+        std::lock_guard<std::mutex> lk(g_audio_renderer_mtx);
+        audio_renderer_stop();
+        audio_renderer_destroy();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_video_renderer_mtx);
+        video_renderer_stop();
+        video_renderer_destroy();
+    }
     g_audio_active = false;
+    g_audio_ct = 0;
 
     AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &kDefaultOutputAddr,
                                       default_output_changed_cb, nullptr);
@@ -1116,11 +1295,14 @@ extern "C" void airplay_stop(void) {
         g_logger = nullptr;
     }
     g_open_connections = 0;
-    g_clock_offset = 0;
+    clock_offset_reset();
     g_last_activity_ns = 0;
+    g_mirror_video_started = false;
+    g_mirror_video_running = false;
     g_stat_frames = 0;
     g_stat_bytes = 0;
     g_video_rebuilding = false;
+    g_video_buffer_overflow = false;
     g_rebuild_scheduled = false;
     g_reset_clock_on_rebuild = false;
     g_video_frames_seen = false;
@@ -1128,6 +1310,7 @@ extern "C" void airplay_stop(void) {
     {
         std::lock_guard<std::mutex> lk(g_video_mtx);
         g_pending_video.clear();
+        g_pending_video_bytes = 0;
         g_have_geom = false;
         g_last_is_h265 = false;
     }
@@ -1305,6 +1488,11 @@ extern "C" void airplay_get_stats(unsigned long long *frames,
                                   unsigned long long *bytes) {
     if (frames) *frames = g_stat_frames.load();
     if (bytes)  *bytes  = g_stat_bytes.load();
+}
+
+extern "C" void airplay_get_video_stats(unsigned long long *decoded_frames,
+                                        unsigned long long *rendered_frames) {
+    video_renderer_get_stats(decoded_frames, rendered_frames);
 }
 
 /* ------------------------------------------------------- notification */

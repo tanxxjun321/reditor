@@ -21,6 +21,7 @@ macOS 上的专业 AirPlay 投屏接收器:启动后,iPhone/iPad(与 Mac 同一 
 
 ```bash
 make bridge       # 构建原生桥(首次需要,见下方依赖)
+make test-bridge  # 运行原生稳定性回归测试
 make run          # dotnet run
 ```
 
@@ -40,8 +41,9 @@ brew install cmake pkg-config gstreamer gst-plugins-base gst-plugins-good \
 的协议核心(vendored 于 `native/uxplay/`,GPLv3)与 GStreamer 渲染管线:
 镜像流走 `h264parse ! avdec_h264(软解,规避 vtdec 尾帧滞留) !
 videoconvert ! glimagesink`,渲染进窗口视图层级最底部的 NSView(黑底兼作
-窗口背景,自动留黑边),Avalonia 悬浮层透明叠加其上;声音走 osxaudiosink。
-C# 侧通过 P/Invoke 调用(`AirMirror/AirPlay/`)。
+窗口背景,自动留黑边),Avalonia 悬浮层透明叠加其上;声音经共享时钟调度后
+由 AUHAL 输出(带 80ms 抖动预填充,视频使用相同呈现延迟),并跟随系统默认
+输出设备。C# 侧通过 P/Invoke 调用(`AirMirror/AirPlay/`)。
 
 ## 发布
 

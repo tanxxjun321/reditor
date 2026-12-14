@@ -76,6 +76,11 @@ void  airplay_set_password(const char *password);
  */
 void  airplay_get_stats(unsigned long long *frames, unsigned long long *bytes);
 
+/* Cumulative decoded and sink-presented frames for the current client.
+ * Unlike input packet counters, rendered_frames exposes decoder/sink stalls. */
+void  airplay_get_video_stats(unsigned long long *decoded_frames,
+                              unsigned long long *rendered_frames);
+
 /*
  * Post a macOS user notification (UNUserNotificationCenter). Authorization
  * is requested lazily on first use; a denial or failure is reported via

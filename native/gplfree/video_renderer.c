@@ -19,6 +19,7 @@
 #include <gst/video/video.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdatomic.h>
 
 #include "video_renderer.h"
 
@@ -49,6 +50,8 @@ static video_renderer_t *renderer = NULL;
 static GstClockTime pipeline_base_time = GST_CLOCK_TIME_NONE;
 static bool sync_enabled = false;
 static bool awaiting_first_packet = false;
+/* Latched by the bus watch and consumed by the host recovery loop. */
+static bool pipeline_failed = false;
 
 /* host callbacks */
 static video_caps_callback_t caps_cb = NULL;
@@ -94,6 +97,8 @@ caps_event_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
 }
 
 /* sink-side fps / presentation-lateness statistics, logged every 5 s */
+static _Atomic unsigned long long total_dec_frames = 0;
+static _Atomic unsigned long long total_sink_frames = 0;
 static guint64 sink_frames = 0;
 static gint64  sink_window_start = 0;
 static gint64  sink_late_sum = 0;
@@ -105,6 +110,7 @@ sink_stats_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
     if (!(GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER))
         return GST_PAD_PROBE_OK;
     sink_frames++;
+    atomic_fetch_add_explicit(&total_sink_frames, 1, memory_order_relaxed);
     GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
     GstClockTime pts = GST_BUFFER_PTS(buf);
     if (GST_CLOCK_TIME_IS_VALID(pts)) {
@@ -149,6 +155,7 @@ decoder_stats_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
     if (!(GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER))
         return GST_PAD_PROBE_OK;
     dec_frames++;
+    atomic_fetch_add_explicit(&total_dec_frames, 1, memory_order_relaxed);
     gint64 now = g_get_monotonic_time();
     if (!dec_window_start) {
         dec_window_start = now;
@@ -214,6 +221,7 @@ pipeline_bus_callback(GstBus *bus, GstMessage *message, void *loop) {
     case GST_MESSAGE_ERROR: {
         GError *err = NULL;
         gchar *debug = NULL;
+        pipeline_failed = true;
         gst_message_parse_error(message, &err, &debug);
         logger_log(logger, LOGGER_ERR, "GStreamer error (video): %s %s",
                    GST_MESSAGE_SRC_NAME(message), err->message);
@@ -253,6 +261,12 @@ pipeline_bus_callback(GstBus *bus, GstMessage *message, void *loop) {
         break;
     }
     return TRUE;
+}
+
+bool video_renderer_take_error(void) {
+    bool failed = pipeline_failed;
+    pipeline_failed = false;
+    return failed;
 }
 
 /* ---------------------------------------------------------- construction */
@@ -356,6 +370,7 @@ void video_renderer_init(logger_t *render_logger, const char *server_name,
 
     logger = render_logger;
     sync_enabled = video_sync;
+    pipeline_failed = false;
     codec_h265_slot = h265_support ? CODEC_H265 : -1;
     int n = h265_support ? NCODECS : 1;
 
@@ -560,7 +575,19 @@ static uint64_t push_buffer(unsigned char *data, int *data_len,
     GstBuffer *buffer = gst_buffer_new_allocate(NULL, *data_len, NULL);
     if (pts) GST_BUFFER_PTS(buffer) = *pts;
     gst_buffer_fill(buffer, 0, data, *data_len);
-    gst_app_src_push_buffer(GST_APP_SRC(renderer->appsrc), buffer);
+    GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(renderer->appsrc), buffer);
+    if (flow != GST_FLOW_OK) {
+        logger_log(logger, LOGGER_WARNING, "video appsrc rejected buffer: %s",
+                   gst_flow_get_name(flow));
+        /* FLUSHING is expected while a pipeline is being paused/replaced and
+         * its own lifecycle path owns recovery. Terminal flow failures must
+         * reach the bus watch so the host rebuilds instead of silently freezing. */
+        if (flow != GST_FLOW_FLUSHING && renderer->pipeline) {
+            GST_ELEMENT_ERROR(renderer->pipeline, STREAM, FAILED,
+                              ("video appsrc push failed: %s", gst_flow_get_name(flow)),
+                              (NULL));
+        }
+    }
     push_stats_tick(tick_ns);
     return 0;
 }
@@ -678,6 +705,19 @@ unsigned int video_renderer_listen(void *loop, int id) {
 
 int video_renderer_active_id(void) {
     return renderer ? renderer->id : -1;
+}
+
+void video_renderer_reset_stats(void) {
+    atomic_store_explicit(&total_dec_frames, 0, memory_order_relaxed);
+    atomic_store_explicit(&total_sink_frames, 0, memory_order_relaxed);
+}
+
+void video_renderer_get_stats(unsigned long long *decoded_frames,
+                              unsigned long long *rendered_frames) {
+    if (decoded_frames)
+        *decoded_frames = atomic_load_explicit(&total_dec_frames, memory_order_relaxed);
+    if (rendered_frames)
+        *rendered_frames = atomic_load_explicit(&total_sink_frames, memory_order_relaxed);
 }
 
 void video_renderer_set_window_handle(uintptr_t handle) {

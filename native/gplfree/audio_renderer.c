@@ -4,7 +4,7 @@
  * Fresh implementation for the AirMirror project: per-format GStreamer
  * pipelines  appsrc -> decoder -> audioconvert -> audioresample -> volume
  * -> level -> output, where the output is either the app's own AUHAL
- * ring buffer (via appsink) or a GStreamer sink element chosen at init
+ * clocked jitter buffer (via appsink) or a GStreamer sink element chosen at init
  * for diagnostics. Supports the two compression types seen on real
  * devices: ct 2 (ALAC 44.1k/16/2) and ct 8 (AAC-ELD 44.1k/2).
  */
@@ -59,6 +59,10 @@ static bool clock_sync[NFORMATS] = { false, false }; /* set PTS on buffers? */
 static bool render_enabled = false;
 static gdouble volume_level = 1.0;
 static GstClockTime pipeline_base_time = GST_CLOCK_TIME_NONE;
+/* Set by the bus watch before it wakes the host loop. The host consumes this
+ * flag to distinguish an audio failure from a video pipeline failure. */
+static bool pipeline_failed = false;
+static gint64 output_stats_window_start = 0;
 
 /* appsink callback: decoded PCM goes into the AUHAL output ring */
 static GstFlowReturn appsink_sample_cb(GstElement *sink, gpointer user_data) {
@@ -71,6 +75,20 @@ static GstFlowReturn appsink_sample_cb(GstElement *sink, gpointer user_data) {
     if (buf && gst_buffer_map(buf, &info, GST_MAP_READ)) {
         /* F32LE stereo interleaved: 8 bytes per frame */
         au_output_write((const float *) info.data, (int) (info.size / 8));
+        gint64 now = g_get_monotonic_time();
+        if (!output_stats_window_start) output_stats_window_start = now;
+        if (now - output_stats_window_start >= 5 * G_TIME_SPAN_SECOND) {
+            unsigned long long underruns, underrun_frames, overruns, dropped, resets;
+            unsigned buffered;
+            au_output_get_stats(&underruns, &underrun_frames, &overruns,
+                                &dropped, &resets, &buffered);
+            logger_log(logger, LOGGER_INFO,
+                       "audio output: buffered %u ms, underruns %llu (%llu frames), "
+                       "overruns %llu (%llu dropped), resets %llu",
+                       buffered * 1000 / 44100, underruns, underrun_frames,
+                       overruns, dropped, resets);
+            output_stats_window_start = now;
+        }
         gst_buffer_unmap(buf, &info);
     }
     gst_sample_unref(sample);
@@ -115,6 +133,7 @@ static gboolean pipeline_bus_callback(GstBus *bus, GstMessage *message, void *lo
     case GST_MESSAGE_ERROR: {
         GError *err = NULL;
         gchar *debug = NULL;
+        pipeline_failed = true;
         gst_message_parse_error(message, &err, &debug);
         logger_log(logger, LOGGER_ERR, "GStreamer error (audio): %s %s",
                    GST_MESSAGE_SRC_NAME(message), err->message);
@@ -137,6 +156,12 @@ static gboolean pipeline_bus_callback(GstBus *bus, GstMessage *message, void *lo
     return TRUE;
 }
 
+bool audio_renderer_take_error(void) {
+    bool failed = pipeline_failed;
+    pipeline_failed = false;
+    return failed;
+}
+
 unsigned int audio_renderer_listen(void *loop, int id) {
     if (id < 0 || id >= NFORMATS || !slot_pipelines[id]) return 0;
     return (unsigned int) gst_bus_add_watch(slot_pipelines[id]->bus,
@@ -152,6 +177,7 @@ void audio_renderer_init(logger_t *render_logger, const char *audiosink,
     (void) artp_pipeline;   /* RTP forwarding is not used by AirMirror */
     logger = render_logger;
     auhal_mode = !strcmp(audiosink, "auhal");
+    pipeline_failed = false;
 
     for (int i = 0; i < NFORMATS; i++) {
         decoder_available[i] = find_decoder(slot_decoder[i]);
@@ -166,7 +192,7 @@ void audio_renderer_init(logger_t *render_logger, const char *audiosink,
     g_object_set(clock, "clock-type", GST_CLOCK_TYPE_REALTIME, NULL);
 
     for (int i = 0; i < NFORMATS; i++) {
-        slot_pipelines[i] = calloc(1, sizeof(audio_pipeline_t));
+        slot_pipelines[i] = (audio_pipeline_t *) calloc(1, sizeof(audio_pipeline_t));
 
         GString *launch = g_string_new("appsrc name=audio_source ! queue ! ");
         if (decoder_available[i]) {
@@ -177,10 +203,11 @@ void audio_renderer_init(logger_t *render_logger, const char *audiosink,
         g_string_append(launch, "volume name=volume ! level ! ");
 
         if (auhal_mode) {
-            /* appsink mode: the sender paces the stream, so no clock sync;
-             * decoded PCM is pushed into the AUHAL ring buffer */
-            g_string_append(launch, "appsink name=auhal_out emit-signals=true sync=false");
-            clock_sync[i] = false;
+            /* Schedule decoded PCM on the same REALTIME clock as video. The
+             * AU ring adds a bounded prefill, matched by the video sink's
+             * render-delay, instead of relying on network arrival timing. */
+            g_string_append(launch, "appsink name=auhal_out emit-signals=true sync=true");
+            clock_sync[i] = true;
         } else {
             g_string_append(launch, audiosink);
             /* ALAC follows the audio-sync setting, AAC the video-sync one */
@@ -280,6 +307,7 @@ void audio_renderer_start(unsigned char *ct) {
     }
     active = slot_pipelines[id];
     active_slot = id;
+    output_stats_window_start = 0;
     gst_element_set_state(active->pipeline, GST_STATE_PLAYING);
     pipeline_base_time = gst_element_get_base_time(active->appsrc);
     if (active->appsink && au_output_start() != 0) {
@@ -304,15 +332,16 @@ void audio_renderer_render_buffer(unsigned char *data, int *data_len,
     int id = active_slot;
 
     GstClockTime pts = (GstClockTime) *ntp_time;
+    bool pts_valid = true;
     if (clock_sync[id]) {
         if (pts < pipeline_base_time) {
-            logger_log(logger, LOGGER_ERR,
-                       "*** ntp_time %.6f predates pipeline base time %.6f",
-                       (double) *ntp_time / NSECS_PER_SEC,
-                       (double) pipeline_base_time / NSECS_PER_SEC);
-            return;
+            /* A newly created audio pipeline can start after the sender's
+             * current timeline. Play that startup tail immediately instead of
+             * dropping it; later packets resume clocked presentation. */
+            pts_valid = false;
+        } else {
+            pts -= pipeline_base_time;
         }
-        pts -= pipeline_base_time;
     }
     if (!frame_first_byte_valid(id, data[0])) {
         logger_log(logger, LOGGER_ERR,
@@ -321,9 +350,18 @@ void audio_renderer_render_buffer(unsigned char *data, int *data_len,
         return;
     }
     GstBuffer *buffer = gst_buffer_new_allocate(NULL, *data_len, NULL);
-    if (clock_sync[id]) GST_BUFFER_PTS(buffer) = pts;
+    if (clock_sync[id] && pts_valid) GST_BUFFER_PTS(buffer) = pts;
     gst_buffer_fill(buffer, 0, data, *data_len);
-    gst_app_src_push_buffer(GST_APP_SRC(active->appsrc), buffer);
+    GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(active->appsrc), buffer);
+    if (flow != GST_FLOW_OK) {
+        logger_log(logger, LOGGER_WARNING, "audio appsrc rejected buffer: %s",
+                   gst_flow_get_name(flow));
+        if (flow != GST_FLOW_FLUSHING && active->pipeline) {
+            GST_ELEMENT_ERROR(active->pipeline, STREAM, FAILED,
+                              ("audio appsrc push failed: %s", gst_flow_get_name(flow)),
+                              (NULL));
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ misc */

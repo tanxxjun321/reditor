@@ -18,6 +18,16 @@ void au_output_reset(void);
 void au_output_destroy(void);
 /* 写入 44100Hz 立体声 interleaved float32;生产者任意线程(GStreamer 流线程) */
 void au_output_write(const float *interleaved, int frames);
+/* Startup/rebuffering target. The video sink uses the same render delay in
+ * AUHAL mode so smoothing network jitter does not introduce A/V offset. */
+unsigned long long au_output_prefill_ns(void);
+/* Cumulative output health counters since the last start. */
+void au_output_get_stats(unsigned long long *underruns,
+                         unsigned long long *underrun_frames,
+                         unsigned long long *overruns,
+                         unsigned long long *dropped_frames,
+                         unsigned long long *resets,
+                         unsigned *buffered_frames);
 
 #ifdef __cplusplus
 }

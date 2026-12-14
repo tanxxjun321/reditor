@@ -16,16 +16,24 @@
 #include <CoreAudio/CoreAudio.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 
 #define AU_RATE 44100
 #define AU_CH   2
 #define RING_FRAMES 22050          /* 0.5s 容量,延迟上界由丢最旧保证(此前误写
                                     * 44100 = 1.0s,事故后残留滞后翻倍) */
+#define AU_PREFILL_FRAMES 3528     /* 80ms:启动/欠载后先攒抖动余量再播放 */
 
 static AudioUnit g_au = NULL;
 static float g_ring[RING_FRAMES * AU_CH];
 static _Atomic unsigned g_rpos = 0;
 static _Atomic unsigned g_wpos = 0;
+static _Atomic bool g_ready = false;
+static _Atomic unsigned long long g_underruns = 0;
+static _Atomic unsigned long long g_underrun_frames = 0;
+static _Atomic unsigned long long g_overruns = 0;
+static _Atomic unsigned long long g_dropped_frames = 0;
+static _Atomic unsigned long long g_resets = 0;
 
 static OSStatus render_cb(void *ud, AudioUnitRenderActionFlags *flags,
                           const AudioTimeStamp *ts, UInt32 bus, UInt32 frames,
@@ -34,22 +42,40 @@ static OSStatus render_cb(void *ud, AudioUnitRenderActionFlags *flags,
     unsigned r = atomic_load_explicit(&g_rpos, memory_order_relaxed);
     unsigned w = atomic_load_explicit(&g_wpos, memory_order_acquire);
     unsigned avail = (w + RING_FRAMES - r) % RING_FRAMES;
+    bool ready = atomic_load_explicit(&g_ready, memory_order_acquire);
+    unsigned long long missing = 0;
+
     for (UInt32 b = 0; b < data->mNumberBuffers; b++) {
         float *out = (float *) data->mBuffers[b].mData;
         for (UInt32 i = 0; i < frames; i++) {
             float l = 0.0f, rr = 0.0f;
-            if (avail) {
+            if (ready && avail) {
                 l  = g_ring[r * AU_CH];
                 rr = g_ring[r * AU_CH + 1];
                 r = (r + 1) % RING_FRAMES;
                 avail--;
+            } else {
+                if (ready) missing++;
             }
             out[i * 2]     = l;
             out[i * 2 + 1] = rr;
         }
     }
+    if (missing) {
+        /* Re-prime after starvation instead of emitting a few samples and
+         * underrunning again on every CoreAudio callback. */
+        atomic_store_explicit(&g_ready, false, memory_order_release);
+        atomic_fetch_add_explicit(&g_underruns, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_underrun_frames, missing, memory_order_relaxed);
+    }
     atomic_store_explicit(&g_rpos, r, memory_order_release);
     return noErr;
+}
+
+static void reset_ring(void) {
+    atomic_store(&g_rpos, 0);
+    atomic_store(&g_wpos, 0);
+    atomic_store(&g_ready, false);
 }
 
 int au_output_init(void) {
@@ -81,20 +107,25 @@ int au_output_init(void) {
 
 int au_output_start(void) {
     if (au_output_init() != 0) return -1;
+    reset_ring();
+    g_underruns = 0;
+    g_underrun_frames = 0;
+    g_overruns = 0;
+    g_dropped_frames = 0;
+    g_resets = 0;
     if (AudioOutputUnitStart(g_au) != noErr) return -1;
     return 0;
 }
 
 void au_output_stop(void) {
     if (g_au) AudioOutputUnitStop(g_au);
-    atomic_store(&g_rpos, 0);
-    atomic_store(&g_wpos, 0);
+    reset_ring();
 }
 
 void au_output_reset(void) {
     /* 与 render_cb 的竞态最坏结果是一瞬间静音/爆音,可接受(见文件头线程模型) */
-    atomic_store(&g_rpos, 0);
-    atomic_store(&g_wpos, 0);
+    reset_ring();
+    atomic_fetch_add_explicit(&g_resets, 1, memory_order_relaxed);
 }
 
 void au_output_destroy(void) {
@@ -107,19 +138,70 @@ void au_output_destroy(void) {
 
 void au_output_write(const float *p, int frames) {
     if (frames <= 0) return;
+    /* A single decoded buffer must not wrap the ring multiple times. Keep the
+     * newest 0.5s if a malformed/oversized input ever arrives. */
+    if (frames >= RING_FRAMES) {
+        int skip = frames - (RING_FRAMES - 1);
+        p += (size_t) skip * AU_CH;
+        frames -= skip;
+        atomic_fetch_add_explicit(&g_overruns, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_dropped_frames, (unsigned long long) skip,
+                                  memory_order_relaxed);
+    }
+
     unsigned w = atomic_load_explicit(&g_wpos, memory_order_relaxed);
     unsigned r = atomic_load_explicit(&g_rpos, memory_order_acquire);
     unsigned used = (w + RING_FRAMES - r) % RING_FRAMES;
-    /* 溢出丢最旧:直播流由发送端实时定速,积压没有意义,延迟必须有界 */
+
+    /* 溢出丢最旧:直播流由发送端实时定速,积压没有意义,延迟必须有界。
+     * Advance rpos with CAS: render_cb also stores rpos, so a plain producer
+     * store would overwrite the consumer's progress and violate SPSC. */
     while (used + (unsigned) frames >= RING_FRAMES) {
-        r = (r + 1) % RING_FRAMES;
-        used = (used + RING_FRAMES - 1) % RING_FRAMES;
+        unsigned drop = used + (unsigned) frames - (RING_FRAMES - 1);
+        unsigned expected = r;
+        unsigned new_r = (r + drop) % RING_FRAMES;
+        if (atomic_compare_exchange_weak_explicit(&g_rpos, &expected, new_r,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            atomic_fetch_add_explicit(&g_overruns, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_dropped_frames, drop, memory_order_relaxed);
+            break;
+        }
+        r = expected;
+        used = (w + RING_FRAMES - r) % RING_FRAMES;
     }
-    atomic_store_explicit(&g_rpos, r, memory_order_release);
+
     for (int i = 0; i < frames; i++) {
         g_ring[w * AU_CH]     = p[i * AU_CH];
         g_ring[w * AU_CH + 1] = p[i * AU_CH + 1];
         w = (w + 1) % RING_FRAMES;
     }
     atomic_store_explicit(&g_wpos, w, memory_order_release);
+
+    r = atomic_load_explicit(&g_rpos, memory_order_acquire);
+    unsigned buffered = (w + RING_FRAMES - r) % RING_FRAMES;
+    if (buffered >= AU_PREFILL_FRAMES)
+        atomic_store_explicit(&g_ready, true, memory_order_release);
+}
+
+unsigned long long au_output_prefill_ns(void) {
+    return (unsigned long long) AU_PREFILL_FRAMES * 1000000000ULL / AU_RATE;
+}
+
+void au_output_get_stats(unsigned long long *underruns,
+                         unsigned long long *underrun_frames,
+                         unsigned long long *overruns,
+                         unsigned long long *dropped_frames,
+                         unsigned long long *resets,
+                         unsigned *buffered_frames) {
+    if (underruns) *underruns = atomic_load_explicit(&g_underruns, memory_order_relaxed);
+    if (underrun_frames) *underrun_frames = atomic_load_explicit(&g_underrun_frames, memory_order_relaxed);
+    if (overruns) *overruns = atomic_load_explicit(&g_overruns, memory_order_relaxed);
+    if (dropped_frames) *dropped_frames = atomic_load_explicit(&g_dropped_frames, memory_order_relaxed);
+    if (resets) *resets = atomic_load_explicit(&g_resets, memory_order_relaxed);
+    if (buffered_frames) {
+        unsigned w = atomic_load_explicit(&g_wpos, memory_order_acquire);
+        unsigned r = atomic_load_explicit(&g_rpos, memory_order_acquire);
+        *buffered_frames = (w + RING_FRAMES - r) % RING_FRAMES;
+    }
 }

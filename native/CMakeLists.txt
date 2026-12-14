@@ -108,4 +108,30 @@ if(AIRMIRROR_BUILD_TESTS)
   add_test(NAME rebuild_blankout_glimagesink_test COMMAND rebuild_blankout_test)
   set_tests_properties(rebuild_blankout_glimagesink_test PROPERTIES
     ENVIRONMENT "AIRMIRROR_TEST_SINK=glimagesink")
+
+  add_executable(audio_error_recovery_test tests/audio_error_recovery_test.mm)
+  target_include_directories(audio_error_recovery_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${GST_INCLUDE_DIRS}
+  )
+  target_link_libraries(audio_error_recovery_test PRIVATE uxplaycore
+    "-framework Cocoa" "-framework QuartzCore" "-framework CoreAudio" "-framework CoreFoundation"
+    "-framework AudioToolbox" "-framework UserNotifications" "-framework IOKit")
+  add_test(NAME audio_error_recovery_test COMMAND audio_error_recovery_test)
+
+  add_executable(video_input_state_test tests/video_input_state_test.mm)
+  target_include_directories(video_input_state_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${GST_INCLUDE_DIRS}
+  )
+  target_link_libraries(video_input_state_test PRIVATE uxplaycore
+    "-framework Cocoa" "-framework QuartzCore" "-framework CoreAudio" "-framework CoreFoundation"
+    "-framework AudioToolbox" "-framework UserNotifications" "-framework IOKit")
+  add_test(NAME video_input_state_test COMMAND video_input_state_test)
+
+  add_executable(au_output_test tests/au_output_test.c)
+  target_include_directories(au_output_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(au_output_test PRIVATE
+    "-framework CoreAudio" "-framework AudioToolbox")
+  add_test(NAME au_output_test COMMAND au_output_test)
 endif()

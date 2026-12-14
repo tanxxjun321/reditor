@@ -1,6 +1,10 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
@@ -181,24 +185,24 @@ public partial class MainWindow : Window {
 
     // 实时统计(原生累计计数器的差分)
     private readonly DispatcherTimer _statsTimer;
-    private ulong _lastFrames;
     private ulong _lastBytes;
+    private ulong _lastRenderedFrames;
 
     private void UpdateStats() {
-        var (frames, bytes) = _service.GetStats();
-        ulong fps = frames - _lastFrames;              // 计时器周期 1s,差分即 fps
+        var (_, bytes, _, renderedFrames) = _service.GetStats();
+        ulong renderedFps = renderedFrames - _lastRenderedFrames;
         ulong bps = (bytes - _lastBytes) * 8;
-        _lastFrames = frames;
         _lastBytes = bytes;
-        _statsText = $"{fps} fps · {bps / 1_000_000.0:F1} Mbps";
+        _lastRenderedFrames = renderedFrames;
+        _statsText = $"{renderedFps} fps · {bps / 1_000_000.0:F1} Mbps";
         RefreshStatus();
     }
 
     private void ResetStats() {
         _statsTimer.Stop();
         _statsText = "";
-        _lastFrames = 0;
         _lastBytes = 0;
+        _lastRenderedFrames = 0;
     }
 
     private void OnGainChanged(object? sender, RangeBaseValueChangedEventArgs e) {
@@ -287,15 +291,65 @@ public partial class MainWindow : Window {
 
     private static readonly string AirPlayLogPath =
         System.IO.Path.Combine(System.IO.Path.GetTempPath(), "airmirror_airplay.log");
-    private static readonly object AirPlayLogLock = new();
+    private const int MaxAirPlayLogBytes = 2 * 1024 * 1024;
+    private static readonly BlockingCollection<string> AirPlayLogQueue = new(2000);
+    private static readonly object AirPlayThrottleLock = new();
+    private static string? _lastRepeatedLog;
+    private static long _lastRepeatedLogAt;
+    private static int _repeatedLogCount;
+    private static int _droppedLogLines;
+
+    static MainWindow() {
+        // The writer lives for the process lifetime. Producers only format and
+        // enqueue, so native RTP/GLib threads never wait for filesystem I/O.
+        Task.Run(WriteAirPlayLogs);
+    }
+
+    private static void EnqueueAirPlayLog(string line) {
+        if (!AirPlayLogQueue.TryAdd(line)) {
+            Interlocked.Increment(ref _droppedLogLines);
+        }
+    }
 
     private static void LogAirPlayEvent(AirPlayService.EventArgs e) {
-        try {
-            lock (AirPlayLogLock) {
-                System.IO.File.AppendAllText(AirPlayLogPath,
-                    $"{DateTime.Now:HH:mm:ss.fff} [{e.Type}] {e.Info ?? ""} {e.Width}x{e.Height}\n");
+        var now = Environment.TickCount64;
+        if (e.Type == AirPlayService.EventType.Log) {
+            lock (AirPlayThrottleLock) {
+                // Collapse identical high-frequency native errors to one line
+                // per second, then report how many duplicates were suppressed.
+                if (e.Info == _lastRepeatedLog && now - _lastRepeatedLogAt < 1000) {
+                    _repeatedLogCount++;
+                    return;
+                }
+                if (_repeatedLogCount > 0) {
+                    EnqueueAirPlayLog($"{DateTime.Now:HH:mm:ss.fff} [Log] previous message repeated {_repeatedLogCount} times\n");
+                    _repeatedLogCount = 0;
+                }
+                _lastRepeatedLog = e.Info;
+                _lastRepeatedLogAt = now;
             }
-        } catch { /* 日志失败不影响功能 */ }
+        }
+        EnqueueAirPlayLog(
+            $"{DateTime.Now:HH:mm:ss.fff} [{e.Type}] {e.Info ?? ""} {e.Width}x{e.Height}\n");
+    }
+
+    private static void WriteAirPlayLogs() {
+        foreach (var first in AirPlayLogQueue.GetConsumingEnumerable()) {
+            var batch = new List<string>(256) { first };
+            while (batch.Count < 256 && AirPlayLogQueue.TryTake(out var line)) batch.Add(line);
+            int dropped = Interlocked.Exchange(ref _droppedLogLines, 0);
+            if (dropped > 0) {
+                batch.Add($"{DateTime.Now:HH:mm:ss.fff} [Log] dropped {dropped} diagnostic lines because the log queue was full\n");
+            }
+            try {
+                if (System.IO.File.Exists(AirPlayLogPath)
+                    && new System.IO.FileInfo(AirPlayLogPath).Length >= MaxAirPlayLogBytes) {
+                    System.IO.File.Copy(AirPlayLogPath, AirPlayLogPath + ".1", true);
+                    System.IO.File.Delete(AirPlayLogPath);
+                }
+                System.IO.File.AppendAllText(AirPlayLogPath, string.Concat(batch));
+            } catch { /* 日志失败不影响功能 */ }
+        }
     }
 
     /// <summary>空态引导页:未连接时显示,已连接时隐藏。</summary>
@@ -319,8 +373,8 @@ public partial class MainWindow : Window {
                 SetStatus($"已连接:{e.Info}");
                 UpdateEmptyState(false, "");
                 RefreshChromeVisibility();
-                _lastFrames = 0;
                 _lastBytes = 0;
+                _lastRenderedFrames = 0;
                 _statsTimer.Start();
                 if (_settings.NotifyOnConnection)
                     _service.ShowNotification("设备已连接", $"{e.Info} 开始镜像");

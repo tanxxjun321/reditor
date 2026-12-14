@@ -24,8 +24,9 @@ bool gstreamer_init(void);
  * routes decoded PCM (F32LE/44.1k/stereo) through an appsink into the
  * AUHAL output; any other value is appended to the pipeline as the sink
  * element. audio_sync/video_sync select whether the sink presents buffers
- * on the shared clock (appsink mode never syncs). artp_pipeline is accepted
- * for interface compatibility but not implemented. */
+ * on the shared clock (AUHAL appsink mode is always clocked; its bounded
+ * prefill is matched by the video sink). artp_pipeline is accepted for
+ * interface compatibility but not implemented. */
 void audio_renderer_init(logger_t *logger, const char *audiosink,
                          const bool *audio_sync, const bool *video_sync,
                          const char *artp_pipeline);
@@ -54,6 +55,9 @@ void audio_renderer_destroy(void);
 
 /* Install a GLib bus watch for format slot <id>; returns the GSource id. */
 unsigned int audio_renderer_listen(void *loop, int id);
+/* Return and clear the error latched by the audio bus watch. Called by the
+ * host after its main loop wakes so audio and video recovery stay separate. */
+bool audio_renderer_take_error(void);
 
 #ifdef __cplusplus
 }

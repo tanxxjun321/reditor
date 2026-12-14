@@ -2,6 +2,9 @@
  * until the replacement pipeline presents its first decoded buffer. */
 #include "../airplay_bridge.mm"
 #include <gst/app/gstappsink.h>
+#include <chrono>
+#include <cstdlib>
+#include <future>
 
 static void drain_main_queue() {
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
@@ -80,7 +83,18 @@ int main() {
     g_last_geom = geom;
     g_have_geom = true;
     g_last_is_h265 = false;
-    rebuild_video_pipeline();
+
+    /* Run the production rebuild off the main thread and deliberately do not
+     * drain the main queue while waiting. The old dispatch_sync implementation
+     * deadlocks here in exactly the same way as Stop joining the GLib thread. */
+    auto rebuild = std::async(std::launch::async, [] {
+        rebuild_video_pipeline();
+    });
+    if (rebuild.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        fprintf(stderr, "FAIL: renderer rebuild synchronously waits for the main thread\n");
+        std::_Exit(1);  /* the blocked worker cannot be joined */
+    }
+    rebuild.get();
     drain_main_queue();
 
     if (g_cover_view.hidden != NO || !g_cover_view.layer.contents) {

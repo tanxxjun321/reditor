@@ -82,10 +82,11 @@ public sealed class AirPlayService : IDisposable {
     /// </summary>
     public void SetPassword(string? password) => NativeBridge.airplay_set_password(password);
 
-    /// <summary>Cumulative mirror-stream counters (frames, payload bytes) since the current client connected.</summary>
-    public (ulong Frames, ulong Bytes) GetStats() {
+    /// <summary>Cumulative stream counters since the current client connected. Rendered frames survive renderer rebuilds.</summary>
+    public (ulong Frames, ulong Bytes, ulong DecodedFrames, ulong RenderedFrames) GetStats() {
         NativeBridge.airplay_get_stats(out ulong frames, out ulong bytes);
-        return (frames, bytes);
+        NativeBridge.airplay_get_video_stats(out ulong decoded, out ulong rendered);
+        return (frames, bytes, decoded, rendered);
     }
 
     /// <summary>Post a macOS user notification. Delivery requires running from an .app bundle.</summary>
@@ -140,6 +141,9 @@ public sealed class AirPlayService : IDisposable {
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         internal static extern void airplay_get_stats(out ulong frames, out ulong bytes);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void airplay_get_video_stats(out ulong decodedFrames, out ulong renderedFrames);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         internal static extern void airplay_show_notification(

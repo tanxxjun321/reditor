@@ -90,8 +90,15 @@ int video_renderer_choose_codec_and_size(bool video_is_jpeg, bool video_is_h265,
  * returns the GSource id, or 0 if that renderer no longer exists (it is
  * destroyed once another codec is selected). */
 unsigned int video_renderer_listen(void *loop, int id);
+/* Return and clear the error latched by the video bus watch. */
+bool video_renderer_take_error(void);
 /* Id of the codec-selected active renderer, -1 before selection. */
 int video_renderer_active_id(void);
+/* Cumulative decoded/presented frames for the current client. These survive
+ * renderer rebuilds; reset them on a new connection. */
+void video_renderer_reset_stats(void);
+void video_renderer_get_stats(unsigned long long *decoded_frames,
+                              unsigned long long *rendered_frames);
 
 /* Supply the NSView* the videosink should embed into, before the sink
  * asks for its window handle. */

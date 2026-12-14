@@ -14,6 +14,7 @@ obj/
 
 # AirPlay native bridge
 native/build/
+native/build-tests/
 
 # Local experiments & one-off test harnesses
 scratch/
