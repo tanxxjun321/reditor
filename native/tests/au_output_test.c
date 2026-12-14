@@ -43,14 +43,17 @@ int main(void) {
     unsigned buffered;
     au_output_get_stats(&underruns, &underrun_frames, &overruns,
                         &dropped, &resets, &buffered);
-    if (overruns != 1 || dropped != 100 || buffered != RING_FRAMES - 1) {
-        fprintf(stderr, "FAIL: overflow stats or bounded capacity are wrong\n");
+    unsigned expected_dropped = (RING_FRAMES - 1) + 100 - AU_PREFILL_FRAMES;
+    if (overruns != 1 || dropped != expected_dropped || buffered != AU_PREFILL_FRAMES) {
+        fprintf(stderr, "FAIL: overflow did not restore the target buffer level "
+                        "(buffered=%u, dropped=%llu, expected=%u)\n",
+                buffered, dropped, expected_dropped);
         return 1;
     }
 
     render(out, 16);
-    if (out[0] != 100.0f || out[2] != 101.0f) {
-        fprintf(stderr, "FAIL: overflow did not discard exactly the oldest frames\n");
+    if (out[0] != (float) expected_dropped || out[2] != (float) (expected_dropped + 1)) {
+        fprintf(stderr, "FAIL: overflow resumed from the wrong audio position\n");
         return 1;
     }
 

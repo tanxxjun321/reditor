@@ -153,22 +153,37 @@ void au_output_write(const float *p, int frames) {
     unsigned r = atomic_load_explicit(&g_rpos, memory_order_acquire);
     unsigned used = (w + RING_FRAMES - r) % RING_FRAMES;
 
-    /* 溢出丢最旧:直播流由发送端实时定速,积压没有意义,延迟必须有界。
-     * Advance rpos with CAS: render_cb also stores rpos, so a plain producer
-     * store would overwrite the consumer's progress and violate SPSC. */
-    while (used + (unsigned) frames >= RING_FRAMES) {
-        unsigned drop = used + (unsigned) frames - (RING_FRAMES - 1);
-        unsigned expected = r;
-        unsigned new_r = (r + drop) % RING_FRAMES;
-        if (atomic_compare_exchange_weak_explicit(&g_rpos, &expected, new_r,
-                                                  memory_order_acq_rel,
-                                                  memory_order_acquire)) {
-            atomic_fetch_add_explicit(&g_overruns, 1, memory_order_relaxed);
-            atomic_fetch_add_explicit(&g_dropped_frames, drop, memory_order_relaxed);
-            break;
+    /* 溢出时丢最旧并直接回到预填充目标水位。只腾出本次写入空间会让
+     * 读写恢复同速后仍永久保持接近 0.5s 的高水位。CAS 避免覆盖
+     * render_cb 并发推进的读指针。 */
+    if (used + (unsigned) frames >= RING_FRAMES) {
+        unsigned long long dropped_now = 0;
+        /* If one input buffer alone exceeds the target, discard its oldest
+         * samples too; advancing rpos cannot drop samples not yet written. */
+        if ((unsigned) frames > AU_PREFILL_FRAMES) {
+            int skip = frames - (int) AU_PREFILL_FRAMES;
+            p += (size_t) skip * AU_CH;
+            frames -= skip;
+            dropped_now += (unsigned long long) skip;
         }
-        r = expected;
-        used = (w + RING_FRAMES - r) % RING_FRAMES;
+
+        while (used + (unsigned) frames > AU_PREFILL_FRAMES) {
+            unsigned drop = used + (unsigned) frames - AU_PREFILL_FRAMES;
+            if (drop > used) drop = used;
+            if (!drop) break;
+            unsigned expected = r;
+            unsigned new_r = (r + drop) % RING_FRAMES;
+            if (atomic_compare_exchange_weak_explicit(&g_rpos, &expected, new_r,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                dropped_now += drop;
+                break;
+            }
+            r = expected;
+            used = (w + RING_FRAMES - r) % RING_FRAMES;
+        }
+        atomic_fetch_add_explicit(&g_overruns, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_dropped_frames, dropped_now, memory_order_relaxed);
     }
 
     for (int i = 0; i < frames; i++) {

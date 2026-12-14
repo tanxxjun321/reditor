@@ -634,6 +634,7 @@ extern "C" {
 static void cb_conn_init(void *cls) {
     (void) cls;
     g_open_connections++;
+    g_last_activity_ns = get_local_time();  /* fresh 15s timeout per connection */
     g_mirror_video_started = false;
     g_mirror_video_running = false;
     if (g_open_connections == 1) set_display_sleep_inhibited(true);
@@ -652,6 +653,7 @@ static void cb_conn_destroy(void *cls) {
     if (g_open_connections > 0) g_open_connections--;
     if (g_open_connections == 0) {
         set_display_sleep_inhibited(false);
+        g_last_activity_ns = 0;
         clock_offset_reset();
         g_stale_since_ns = 0;
         g_mirror_video_started = false;

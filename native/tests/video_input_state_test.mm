@@ -5,6 +5,24 @@
 
 int main() {
     g_running = true;
+
+    /* A new client must receive a fresh dead-connection timeout even when the
+     * previous session's last activity is already beyond the 15s limit. */
+    g_last_activity_ns = get_local_time() - 20ULL * 1000000000ULL;
+    uint64_t connect_started = get_local_time();
+    cb_conn_init(nullptr);
+    uint64_t connect_finished = get_local_time();
+    uint64_t activity = g_last_activity_ns.load();
+    if (activity < connect_started || activity > connect_finished) {
+        fprintf(stderr, "FAIL: new connection inherited the previous session's stale activity\n");
+        return 1;
+    }
+    cb_conn_destroy(nullptr);
+    if (g_last_activity_ns != 0) {
+        fprintf(stderr, "FAIL: disconnected session left activity armed while idle\n");
+        return 1;
+    }
+
     cb_mirror_video_running(nullptr, true);
     if (!g_mirror_video_started || !g_mirror_video_running) {
         fprintf(stderr, "FAIL: mirror thread start was not tracked\n");
